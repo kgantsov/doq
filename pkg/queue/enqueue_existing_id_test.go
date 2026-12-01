@@ -232,3 +232,42 @@ func TestQueueEnqueueReadyOtherGroupIsIgnored(t *testing.T) {
 		})
 	}
 }
+
+// TestQueueEnqueueOmittedGroupIsIgnored re-enqueues a ready id that was enqueued
+// without a group on a round-robin queue. The store keeps the empty group but
+// the ready queue files it under "default", so the duplicate check missed it
+// and the message ended up on the ready queue twice. Its ack also never
+// released the unacked slot it took.
+func TestQueueEnqueueOmittedGroupIsIgnored(t *testing.T) {
+	pq := newDeliveryLimitQueue(t, "fair", entity.QueueSettings{
+		Strategy: "round_robin", MaxUnacked: 1, AckTimeout: 60,
+	})
+
+	_, err := pq.Enqueue(1, "", 10, "msg", nil)
+	require.NoError(t, err)
+
+	for _, group := range []string{"", "g2"} {
+		m, err := pq.Enqueue(1, group, 20, "copy", nil)
+		require.NoError(t, err)
+		assert.True(t, m.AlreadyExists, "retry with group %q", group)
+		assert.Equal(t, "msg", m.Content)
+		assert.Equal(t, int64(1), pq.GetStats().Ready)
+	}
+
+	m, err := pq.Dequeue(false, 0, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), m.ID)
+
+	_, err = pq.Dequeue(false, 0, time.Now())
+	require.ErrorIs(t, err, errors.ErrEmptyQueue)
+
+	require.NoError(t, pq.Ack(1))
+
+	// The ack released the group's only unacked slot.
+	_, err = pq.Enqueue(2, "", 10, "next", nil)
+	require.NoError(t, err)
+
+	m, err = pq.Dequeue(false, 0, time.Now())
+	require.NoError(t, err, "group starved after ack of a message without a group")
+	assert.Equal(t, uint64(2), m.ID)
+}
