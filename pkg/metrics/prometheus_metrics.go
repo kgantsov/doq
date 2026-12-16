@@ -14,7 +14,12 @@ type PrometheusMetrics struct {
 	Messages        *prometheus.GaugeVec
 	UnackedMessages *prometheus.GaugeVec
 	ReadyMessages   *prometheus.GaugeVec
-	Registry        *prometheus.Registry
+	// DeliverableMessages is the part of ReadyMessages that a dequeue can hand
+	// out now, without the messages held back by a group's unacked limit or
+	// scheduled for later.
+	DeliverableMessages *prometheus.GaugeVec
+	Groups              *prometheus.GaugeVec
+	Registry            *prometheus.Registry
 }
 
 func NewPrometheusMetrics(registry prometheus.Registerer, namespace, subsystem string) *PrometheusMetrics {
@@ -108,5 +113,43 @@ func NewPrometheusMetrics(registry prometheus.Registerer, namespace, subsystem s
 	)
 	prometheus.MustRegister(m.ReadyMessages)
 
+	m.DeliverableMessages = promauto.With(registry).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: subsystem,
+			Name:      "deliverable_messages",
+			Help:      "Number of ready messages a dequeue can hand out now, leaving out those held back by a group's unacked limit or scheduled for later.",
+		},
+		[]string{"queue_name"},
+	)
+	prometheus.MustRegister(m.DeliverableMessages)
+
+	m.Groups = promauto.With(registry).NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: namespace,
+			Subsystem: subsystem,
+			Name:      "groups",
+			Help:      "Number of groups with queued or unacked messages.",
+		},
+		[]string{"queue_name"},
+	)
+	prometheus.MustRegister(m.Groups)
+
 	return m
+}
+
+// DeleteQueue removes every series of queue queueName, so a deleted queue stops
+// being exported instead of reporting its last values forever.
+func (m *PrometheusMetrics) DeleteQueue(queueName string) {
+	labels := prometheus.Labels{"queue_name": queueName}
+	for _, counter := range []*prometheus.CounterVec{
+		m.EnqueueTotal, m.DequeueTotal, m.AckTotal, m.NackTotal, m.DroppedTotal,
+	} {
+		counter.Delete(labels)
+	}
+	for _, gauge := range []*prometheus.GaugeVec{
+		m.Messages, m.UnackedMessages, m.ReadyMessages, m.DeliverableMessages, m.Groups,
+	} {
+		gauge.Delete(labels)
+	}
 }

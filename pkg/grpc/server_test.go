@@ -692,9 +692,11 @@ func TestGetQueues(t *testing.T) {
 				AckRPS:     1.2,
 				NackRPS:    2.3,
 			},
-			Ready:   123,
-			Unacked: 456,
-			Total:   789,
+			Ready:       123,
+			Unacked:     456,
+			Total:       789,
+			Deliverable: 42,
+			Groups:      7,
 		},
 	})
 
@@ -709,6 +711,8 @@ func TestGetQueues(t *testing.T) {
 	assert.Equal(t, int64(123), resp.Queues[0].Ready)
 	assert.Equal(t, int64(456), resp.Queues[0].Unacked)
 	assert.Equal(t, int64(789), resp.Queues[0].Total)
+	assert.Equal(t, int64(42), resp.Queues[0].Deliverable)
+	assert.Equal(t, int64(7), resp.Queues[0].Groups)
 	assert.Equal(t, float64(3.1), resp.Queues[0].Stats.EnqueueRPS)
 	assert.Equal(t, float64(2.5), resp.Queues[0].Stats.DequeueRPS)
 	assert.Equal(t, float64(1.2), resp.Queues[0].Stats.AckRPS)
@@ -744,9 +748,11 @@ func TestGetQueue(t *testing.T) {
 			AckRPS:     1.2,
 			NackRPS:    2.3,
 		},
-		Ready:   123,
-		Unacked: 456,
-		Total:   789,
+		Ready:       123,
+		Unacked:     456,
+		Total:       789,
+		Deliverable: 42,
+		Groups:      7,
 	}, nil)
 
 	resp, err := client.GetQueue(ctx, &pb.GetQueueRequest{Name: "test-queue-3"})
@@ -759,6 +765,8 @@ func TestGetQueue(t *testing.T) {
 	assert.Equal(t, int64(123), resp.Ready)
 	assert.Equal(t, int64(456), resp.Unacked)
 	assert.Equal(t, int64(789), resp.Total)
+	assert.Equal(t, int64(42), resp.Deliverable)
+	assert.Equal(t, int64(7), resp.Groups)
 	assert.Equal(t, float64(3.1), resp.Stats.EnqueueRPS)
 	assert.Equal(t, float64(2.5), resp.Stats.DequeueRPS)
 	assert.Equal(t, float64(1.2), resp.Stats.AckRPS)

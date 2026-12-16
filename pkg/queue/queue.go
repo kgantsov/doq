@@ -27,6 +27,12 @@ type QueueInfo struct {
 	Ready    int64
 	Unacked  int64
 	Total    int64
+	// Deliverable is the part of Ready that a dequeue can hand out now: fair
+	// queues leave out messages held back by their group's unacked limit,
+	// delayed queues those scheduled for later.
+	Deliverable int64
+	// Groups is the number of groups with queued or unacked messages.
+	Groups int64
 }
 
 // AckTimeoutHandler handles an expired ack deadline for message id in queue
@@ -112,14 +118,23 @@ func (q *Queue) Init(queueType, queueName string, settings entity.QueueSettings)
 }
 
 func (q *Queue) GetStats() *QueueInfo {
+	// Each count takes its own lock, so a concurrent operation can land between
+	// them. Read Ready once so Total adds up, and cap Deliverable at it so the
+	// held-back count (Ready - Deliverable) never goes negative.
+	ready := int64(q.queue.Len())
+	unacked := int64(q.ackQueue.Len())
+
 	return &QueueInfo{
 		Name:     q.config.Name,
 		Type:     q.config.Type,
 		Settings: q.config.Settings,
 		Stats:    q.stats.GetRPS(),
-		Ready:    int64(q.queue.Len()),
-		Unacked:  int64(q.ackQueue.Len()),
-		Total:    int64(q.queue.Len() + q.ackQueue.Len()),
+		Ready:    ready,
+		Unacked:  unacked,
+		Total:    ready + unacked,
+
+		Deliverable: min(int64(q.queue.Deliverable()), ready),
+		Groups:      int64(q.queue.Groups()),
 	}
 }
 
@@ -137,6 +152,12 @@ func (q *Queue) updatePrometheusQueueSizes() {
 		q.PrometheusMetrics.ReadyMessages.With(
 			prometheus.Labels{"queue_name": q.config.Name},
 		).Set(readyMessages)
+		q.PrometheusMetrics.DeliverableMessages.With(
+			prometheus.Labels{"queue_name": q.config.Name},
+		).Set(min(float64(q.queue.Deliverable()), readyMessages))
+		q.PrometheusMetrics.Groups.With(
+			prometheus.Labels{"queue_name": q.config.Name},
+		).Set(float64(q.queue.Groups()))
 	}
 }
 
@@ -313,7 +334,14 @@ func (q *Queue) UpdateQueue(settings entity.QueueSettings) error {
 		return err
 	}
 
-	return q.queue.UpdateMaxUnacked(q.config.Settings.MaxUnacked)
+	if err := q.queue.UpdateMaxUnacked(q.config.Settings.MaxUnacked); err != nil {
+		return err
+	}
+
+	// The limit changes how many messages are deliverable.
+	q.updatePrometheusQueueSizes()
+
+	return nil
 }
 
 func (q *Queue) DeleteQueue() error {
@@ -330,10 +358,17 @@ func (q *Queue) DeleteQueue() error {
 	}
 
 	q.stop()
-
-	q.updatePrometheusQueueSizes()
+	q.deletePrometheusMetrics()
 
 	return nil
+}
+
+// deletePrometheusMetrics stops exporting the queue's series, so a queue that
+// is gone does not keep reporting its last values.
+func (q *Queue) deletePrometheusMetrics() {
+	if q.cfg.Prometheus.Enabled {
+		q.PrometheusMetrics.DeleteQueue(q.config.Name)
+	}
 }
 
 // stop shuts down the queue's background work and wakes any consumer blocked

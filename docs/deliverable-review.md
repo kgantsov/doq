@@ -1,0 +1,185 @@
+# Deliverable and groups counts: review findings
+
+## Context
+
+BE-5422 caps transcode jobs per domain with fair queues and `max_unacked`. To
+see how much work is held back by that cap, each queue reports two new numbers,
+in `GetStats` (HTTP and gRPC) and as Prometheus gauges:
+
+- **deliverable**: ready messages a dequeue can hand out now. Fair queues leave
+  out messages held back by their group's unacked limit; delayed queues leave
+  out messages scheduled for later.
+- **groups**: groups with queued or unacked messages.
+
+Both are kept up to date by every mutation so reading them is O(1) (or close
+to it), since `updatePrometheusQueueSizes` reads them after every enqueue,
+dequeue, ack and nack.
+
+A code review of the change found nine issues. Eight are fixed; one (the weight
+truncation) is left for a separate ticket.
+
+## Findings
+
+| # | Finding | Where | Status |
+|---|---------|-------|--------|
+| 1 | `UpdateMaxUnacked` recomputed the deliverable total but left every group's stored weight as it was, so `Dequeue` and `PeekReady` disagreed with `Deliverable` until each group next changed. | `FairWeightedQueue.UpdateMaxUnacked` | Fixed |
+| 2 | Round-robin `activeGroups` never went back down when a prefix group's node (`a` for `a.b`) was pruned, so `Groups` stayed above 0 on an empty queue. | `FairRoundRobinQueue.groupActive` | Fixed |
+| 3 | `UpdateQueue` changed the unacked limit, and with it the deliverable count, without refreshing the gauges. | `Queue.UpdateQueue` | Fixed |
+| 4 | The delayed queue's `Deliverable` returned `Len()`, counting messages scheduled for later. | `DelayedQueue.Deliverable` | Fixed |
+| 5 | With no limit, a negative unacked count (a duplicate release) overflowed `MaxInt64 - unacked`, making the group's deliverable count 0. | `FairWeightedQueue.UpdateWeights` | Fixed |
+| 6 | `GetStats` read its counts under separate locks (and `Len()` twice), so `Total` could differ from `Ready + Unacked` and `Deliverable` could exceed `Ready`. | `Queue.GetStats` | Fixed |
+| 7 | A deleted queue's Prometheus series were never removed, so its gauges kept exporting their last values. | `Queue.DeleteQueue`, `QueueManager.Reset` | Fixed |
+| 8 | `CalculateWeight` truncates `weight * 10`, so a weighted group stops being picked below its limit (100 allows 91). `effectiveMaxUnacked` models this instead of fixing it. | `CalculateWeight` | Open, separate ticket |
+| 9 | Six mutators repeated the same before/after bookkeeping for the deliverable total. | `FairWeightedQueue` | Fixed |
+
+### 1. Stale weights after a limit change
+
+`UpdateMaxUnacked` now recomputes every group's weight along with the total.
+
+The old code skipped this on purpose, to avoid changing which group `Dequeue`
+picks for a given seed. That reasoning was backwards: a replica restored from a
+snapshot rebuilds every weight with the current limit, so a live replica that
+kept the old weights could pick a different group for the same seed. Recomputing
+keeps them in step. `WeightedAVL.Sample` depends only on each key's weight, in
+key order, and not on the tree's shape, so the order the groups are updated in
+does not matter.
+
+`TestFSMDeterminism` now changes the limit in about 3% of its operations (fair
+queues only). It rarely catches this bug, because both replicas apply each change
+the same way and only differ if a restore lands before the stale groups are
+touched again. `TestFairWeightedQueueUpdateMaxUnackedRecomputesWeights` checks it
+directly by comparing the weights with a queue built from scratch.
+
+### 2. Groups count stuck after pruning
+
+`groupActive` now checks that the group's own node has messages queued, not that
+the node exists. A node outlives its own messages while a subgroup still has
+some, and `removeEmptyChild` prunes it later without tracking its group. With the
+new check the group is already inactive by then, so pruning cannot leave the
+count behind.
+
+### 5. Negative unacked count
+
+`UpdateWeights` returns early when the group's count is already 0. The key
+outlives the group's last unacked message while it still has queued ones, so
+checking that the key exists was not enough.
+
+### 6. Inconsistent stats
+
+`GetStats` reads `Ready` once, derives `Total` from it, and caps `Deliverable` at
+`Ready`. The gauge is capped the same way. The counts still come from separate
+locks; one snapshot under a single lock would need a new method on
+`MemoryQueue` and was not worth it.
+
+### 7. Series left after delete
+
+`PrometheusMetrics.DeleteQueue` removes every series of a queue: counters and
+gauges. It runs from `Queue.DeleteQueue` and from `QueueManager.Reset`, which
+drops all queues before a snapshot restore. A queue that comes back starts its
+counters from 0, which `rate()` treats as a counter reset.
+
+### 9. Repeated bookkeeping
+
+Each mutator now starts with `defer q.trackDeliverable(group)()`, like the
+round-robin queue's `trackActive`.
+
+## Delayed queues
+
+A delayed queue's messages become due as time passes, with no mutation, so a
+plain counter updated by mutations is not enough. Three ways to count them were
+considered.
+
+**First fix: walk the heap once a second.** Cache the count for the current
+second and walk the due part of the heap when the second changes. A min-heap's
+children are never due before their parent, so the walk visits O(due) items.
+It is correct, but the walk holds the queue's lock, and with a large backlog
+(when the metric matters most) it stalls one operation a second.
+
+**Option 1: per-second buckets (chosen).** Keep `due` (messages with
+`Priority <= frontier`), a map of message counts per future second, and a
+min-heap of those seconds. A mutation adds to or subtracts from `due` or its
+second's bucket. As time passes, `advance` moves each bucket that came due into
+`due` and moves the frontier forward. Each message moves once.
+
+**Option 2: an order-statistics tree.** Replace the heap with a balanced tree
+keyed by `(priority, id)` that tracks subtree sizes, and answer "how many are
+due" with a rank query.
+
+### Time
+
+n = messages in the queue, F = distinct future seconds among them (F ≤ n, and F
+is at most the scheduling horizon in seconds).
+
+| Operation | Heap walk | Option 1: buckets | Option 2: tree |
+|-----------|-----------|-------------------|----------------|
+| Enqueue | O(log n) | O(log n) + O(log F) for a new second | O(log n) |
+| Dequeue | O(log n) | O(log n) + O(1) | O(log n) |
+| Delete | O(log n) | O(log n) + O(1) | O(log n) |
+| UpdatePriority | O(log n) | O(log n) + O(1), or O(log F) for a new second | O(log n) |
+| Peek / PeekReady | O(1) | O(1) | O(log n), or O(1) with a cached minimum |
+| `Deliverable` | O(due) once a second | amortized O(log F) | O(log n) |
+
+Option 1's bucket work is amortized over the enqueues that created the buckets.
+A single call can cost O(F log F) after a long quiet period, but mutations also
+advance the frontier, so that only happens when nothing touches the queue.
+
+### Memory
+
+| | Option 1 | Option 2 |
+|-|----------|----------|
+| Per message | Unchanged: a slice slot and an `idToIndex` entry | A tree node of about 48–56 bytes plus an id-to-node map entry |
+| Extra | O(F): one map entry and one heap slot per future second | None |
+| 1M messages | At most about 4 MB with delays up to a day (F ≤ 86,400), independent of n | About 40–50 MB more, plus a million objects for the GC to scan |
+
+### Correctness and scope
+
+| | Option 1 | Option 2 |
+|-|----------|----------|
+| Clock steps back | Recount from scratch, O(n log F), only on a clock step | Always exact for any `now` |
+| What changes | `DelayedQueue` only | The data structure behind every `DelayedQueue` operation; its tie-break must match `PriorityMemoryQueue.Less` or dequeue order changes and replicas diverge |
+| Ack queue | Not affected: max-first queues do not count | Pays the extra memory unless it keeps the heap |
+
+Option 2 would only be worth it for questions option 1 cannot answer, such as
+"how many are due within 5 minutes".
+
+### Implementation notes
+
+- `track` handles every mutation. It also calls `advance` with the current time,
+  so buckets drain even when nothing calls `Deliverable` (Prometheus off, no
+  stats requests); otherwise the map would grow with uptime.
+- A bucket emptied by a delete stays in the map at 0 until its second passes,
+  so the heap of seconds never holds a key twice.
+- The clock is `time.Now()`, as in `PeekReady`. The count is for reporting
+  only, so it does not need the Raft log's time.
+- The ack queue (`NewDelayedQueue(false)`) keeps no counting state and reports
+  `Len()`.
+
+### Benchmark
+
+`BenchmarkDelayedQueueDeliverable`: 1M messages, about 860k of them due; each
+operation is an enqueue, a dequeue and a `Deliverable` call, as
+`updatePrometheusQueueSizes` does. Apple M2 Pro, 3 runs of 3s each.
+
+| | ns/op | Slowest `Deliverable` | allocs/op |
+|-|-------|-----------------------|-----------|
+| Heap walk | 1,961–2,020 | 8.6–9.4 ms | 1 |
+| Option 1 | 2,084–2,093 | 24–43 µs | 1 |
+
+Option 1 removes the once-a-second stall for about 4% on the average operation,
+spent on reading the clock and updating the map.
+
+## Behavior changes
+
+- On a weighted queue, `Dequeue` follows a new `max_unacked` as soon as it is
+  set, rather than as each group next changes.
+- Deleting a queue or restoring a snapshot removes the queue's counters as well
+  as its gauges.
+- A delayed queue's `deliverable` no longer counts messages scheduled for later.
+
+## Open
+
+- **Weight truncation (#8).** Fixing `CalculateWeight` so a group's weight is 0
+  only at its limit (for example a minimum weight of 1 below the limit) would
+  make `effectiveMaxUnacked` equal `max_unacked` and remove the binary search.
+  It changes how often each group is picked on every weighted queue, and the
+  expected values in `TestCalculateWeight`, so it needs its own ticket.

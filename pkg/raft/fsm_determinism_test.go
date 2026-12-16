@@ -97,13 +97,14 @@ func TestFSMDeterminism(t *testing.T) {
 }
 
 type determinismHarness struct {
-	t       *testing.T
-	seed    int64
-	rng     *rand.Rand
-	cfg     *config.Config
-	queue   string
-	groups  []string
-	delayed bool
+	t        *testing.T
+	seed     int64
+	rng      *rand.Rand
+	cfg      *config.Config
+	queue    string
+	settings *pb.QueueSettings
+	groups   []string
+	delayed  bool
 
 	a, b  *FSM
 	index uint64
@@ -127,10 +128,11 @@ func newDeterminismHarness(
 				QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
 			},
 		},
-		queue:   "q",
-		groups:  groups,
-		delayed: delayed,
-		now:     time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		queue:    "q",
+		settings: settings,
+		groups:   groups,
+		delayed:  delayed,
+		now:      time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
 	}
 	h.a = h.openFSM()
 	h.b = h.openFSM()
@@ -294,10 +296,24 @@ func (h *determinismHarness) randomOp() {
 			&pb.RaftCommand{Cmd: &pb.RaftCommand_UpdatePriority{UpdatePriority: &pb.UpdatePriorityRequest{
 				QueueName: h.queue, Id: id, Priority: priority,
 			}}})
-	default:
+	case r < 97 || h.delayed:
 		id := h.anyID()
 		h.apply(fmt.Sprintf("delete id=%d", id),
 			&pb.RaftCommand{Cmd: &pb.RaftCommand_Delete{Delete: &pb.DeleteRequest{QueueName: h.queue, Id: id}}})
+	default:
+		// Changing the unacked limit must change the live replica's scheduling
+		// exactly as rebuilding it from a snapshot would. 0 means unlimited;
+		// limits above 18 hit the weighted strategy's weight truncation.
+		maxUnacked := uint32(h.rng.Intn(25))
+		h.apply(fmt.Sprintf("update queue max_unacked=%d", maxUnacked),
+			&pb.RaftCommand{Cmd: &pb.RaftCommand_UpdateQueue{UpdateQueue: &pb.UpdateQueueRequest{
+				Name: h.queue,
+				Settings: &pb.QueueSettings{
+					Strategy:   h.settings.Strategy,
+					MaxUnacked: maxUnacked,
+					AckTimeout: h.settings.AckTimeout,
+				},
+			}}})
 	}
 }
 

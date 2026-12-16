@@ -169,6 +169,10 @@ prefix:
 | `doq_queues_messages` | gauge | Total messages in the queue. |
 | `doq_queues_ready_messages` | gauge | Messages ready to be dequeued. |
 | `doq_queues_unacked_messages` | gauge | In-flight (dequeued but unacked) messages. |
+| `doq_queues_deliverable_messages` | gauge | Ready messages a dequeue can hand out now: fair queues leave out those held back by their group's `max_unacked`, delayed queues those scheduled for later. |
+| `doq_queues_groups` | gauge | Groups with queued or unacked messages (0 for delayed queues). |
+
+A deleted queue's series are removed, so it stops being exported.
 
 gRPC request metrics are exposed under the `doq_grpc_` prefix.
 

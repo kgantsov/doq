@@ -3,6 +3,7 @@ package memory
 import (
 	"container/heap"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -12,6 +13,12 @@ import (
 
 type FairWeightedQueue struct {
 	maxUnacked int
+	// effectiveMaxUnacked is the unacked count at which a group's weight drops to
+	// 0 and Dequeue stops picking it; see effectiveMaxUnacked.
+	effectiveMaxUnacked int
+	// deliverable is the sum of groupDeliverable over all groups, kept up to date
+	// by trackDeliverable around every mutation so Deliverable is O(1).
+	deliverable int
 
 	weights        *avl.WeightedAVL
 	unackedByGroup map[string]int
@@ -40,12 +47,50 @@ func CalculateWeight(maxUnacked int, unacked int, queueSize int) int {
 	return int(weight)
 }
 
+// effectiveMaxUnacked returns the unacked count at which CalculateWeight first
+// returns 0 for a non-empty group. CalculateWeight truncates, so above a limit
+// of 18 a group stops being picked below maxUnacked (100 allows 91). The weight
+// never grows with unacked, so a binary search finds it.
+func effectiveMaxUnacked(maxUnacked int) int {
+	if maxUnacked == 0 || maxUnacked == math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return sort.Search(maxUnacked, func(unacked int) bool {
+		return CalculateWeight(maxUnacked, unacked, 1) == 0
+	})
+}
+
 func NewFairWeightedQueue(maxUnacked int) *FairWeightedQueue {
 	return &FairWeightedQueue{
-		weights:        avl.NewWeightedAVL(),
-		queues:         make(map[string]*PriorityMemoryQueue),
-		unackedByGroup: make(map[string]int),
-		maxUnacked:     maxUnacked,
+		weights:             avl.NewWeightedAVL(),
+		queues:              make(map[string]*PriorityMemoryQueue),
+		unackedByGroup:      make(map[string]int),
+		maxUnacked:          maxUnacked,
+		effectiveMaxUnacked: effectiveMaxUnacked(maxUnacked),
+	}
+}
+
+// groupDeliverable is how many of group's queued messages Dequeue can still hand
+// out before the group reaches its effective unacked limit. Must be called under
+// the lock.
+func (q *FairWeightedQueue) groupDeliverable(group string) int {
+	queue, ok := q.queues[group]
+	if !ok {
+		return 0
+	}
+	return min(queue.Len(), max(0, q.effectiveMaxUnacked-q.unackedByGroup[group]))
+}
+
+// trackDeliverable records group's deliverable count and returns a func that
+// applies the change since then to the total, for a mutator to defer:
+//
+//	defer q.trackDeliverable(group)()
+//
+// Must be called under the lock.
+func (q *FairWeightedQueue) trackDeliverable(group string) func() {
+	before := q.groupDeliverable(group)
+	return func() {
+		q.deliverable += q.groupDeliverable(group) - before
 	}
 }
 
@@ -58,12 +103,28 @@ func (q *FairWeightedQueue) UpdateMaxUnacked(maxUnacked int) error {
 		maxUnacked = math.MaxInt64
 	}
 	q.maxUnacked = maxUnacked
+	q.effectiveMaxUnacked = effectiveMaxUnacked(maxUnacked)
+
+	// The limit applies to every group, so recompute every weight and the
+	// total. A replica restored from a snapshot computes its weights with the
+	// new limit, so a live one must too or the two would pick different groups
+	// for the same seed. Sample depends only on each key's weight, not on the
+	// order the keys are updated in.
+	q.deliverable = 0
+	for group, queue := range q.queues {
+		q.weights.Update(
+			group, CalculateWeight(q.maxUnacked, q.unackedByGroup[group], queue.Len()),
+		)
+		q.deliverable += q.groupDeliverable(group)
+	}
 	return nil
 }
 
 func (q *FairWeightedQueue) Enqueue(group string, item *Item) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
+	defer q.trackDeliverable(group)()
 
 	if _, ok := q.queues[group]; !ok {
 		q.queues[group] = NewPriorityMemoryQueue(true)
@@ -92,6 +153,8 @@ func (q *FairWeightedQueue) Dequeue(ack bool, seed uint64, now time.Time) *Item 
 		log.Debug().Msgf("No group selected")
 		return nil
 	}
+
+	defer q.trackDeliverable(selectedGroup)()
 
 	item := heap.Pop(q.queues[selectedGroup]).(*Item)
 	if item == nil {
@@ -152,6 +215,8 @@ func (q *FairWeightedQueue) Delete(group string, id uint64) *Item {
 		return nil
 	}
 
+	defer q.trackDeliverable(group)()
+
 	item := q.queues[group].Delete(id)
 	if item == nil {
 		return nil
@@ -196,13 +261,34 @@ func (q *FairWeightedQueue) Len() uint64 {
 	return total
 }
 
+func (q *FairWeightedQueue) Deliverable() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+
+	return uint64(q.deliverable)
+}
+
+// Groups counts the groups in queues, which holds a group exactly while it has
+// queued or unacked messages.
+func (q *FairWeightedQueue) Groups() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+
+	return uint64(len(q.queues))
+}
+
 func (q *FairWeightedQueue) UpdateWeights(group string, id uint64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	if _, ok := q.unackedByGroup[group]; !ok {
+	// The key outlives its last unacked message while the group still holds
+	// queued ones, so check the count too: a release with nothing in flight
+	// (a duplicate) must not drive it negative.
+	if q.unackedByGroup[group] <= 0 {
 		return nil
 	}
+
+	defer q.trackDeliverable(group)()
 
 	q.unackedByGroup[group]--
 
@@ -226,6 +312,8 @@ func (q *FairWeightedQueue) UpdateWeights(group string, id uint64) error {
 func (q *FairWeightedQueue) MarkUnacked(group string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
+	defer q.trackDeliverable(group)()
 
 	// Dequeue(ack=false) keeps an emptied group's queue while it has unacked
 	// messages, and UpdateWeights relies on it existing; do the same here.

@@ -25,6 +25,9 @@ type GroupNode struct {
 	// mutation can adjust the aggregate counter by a delta instead of recounting.
 	// Only ever true for leaf nodes (see refreshLeafReady).
 	ready bool
+	// deliverable caches this leaf's contribution to the queue's deliverable
+	// total, for the same reason; it is 0 for internal nodes.
+	deliverable int
 }
 
 func NewGroupNode(name string, parent *GroupNode) *GroupNode {
@@ -51,6 +54,12 @@ type FairRoundRobinQueue struct {
 	// instead of walking the whole tree. It is maintained incrementally by
 	// refreshLeafReady at every mutation point.
 	readyLeaves int
+	// deliverable sums each leaf's queued messages up to the room left under its
+	// group's unacked limit, maintained by refreshLeafReady like readyLeaves.
+	deliverable int
+	// activeGroups counts the groups that hold queued or unacked messages,
+	// maintained by trackActive around every mutation of a group.
+	activeGroups int
 }
 
 // NewFairRoundRobinQueue creates a new FairQueue
@@ -92,6 +101,9 @@ func (fq *FairRoundRobinQueue) Enqueue(group string, item *Item) {
 	if group == "" {
 		group = "default"
 	}
+
+	wasActive := fq.groupActive(group)
+	defer fq.trackActive(group, wasActive)
 
 	groups := strings.Split(group, ".")
 
@@ -206,10 +218,12 @@ func (fq *FairRoundRobinQueue) getGroupKeyForNode(node *GroupNode) string {
 	return node.groupKey
 }
 
-// refreshLeafReady recomputes whether node is a ready leaf and keeps readyLeaves
-// in sync via the node's cached ready flag. A node counts as ready only when it
-// is a leaf (no children), holds at least one message, and its group is under the
-// unacked limit — the same leaf-level gating dequeueFromNode applies. Call it after
+// refreshLeafReady recomputes whether node is a ready leaf and how many of its
+// messages are deliverable, and keeps readyLeaves and deliverable in sync via the
+// node's cached values. A node counts as ready only when it is a leaf (no
+// children), holds at least one message, and its group is under the unacked
+// limit — the same leaf-level gating dequeueFromNode applies. Its deliverable
+// count is its queued messages up to the room left under that limit. Call it after
 // any change to the node's queue length, its group's unacked count, or its
 // children. Must be called under the write lock.
 //
@@ -219,8 +233,18 @@ func (fq *FairRoundRobinQueue) getGroupKeyForNode(node *GroupNode) string {
 // full path and as a prefix of another (which strands messages regardless). In
 // that case this counter may report ready when a walk would not — a harmless
 // false positive (an extra no-op Dequeue), never a false negative, so no
-// deliverable message is ever missed.
+// deliverable message is ever missed. The deliverable count overcounts the same
+// way.
 func (fq *FairRoundRobinQueue) refreshLeafReady(node *GroupNode) {
+	deliverable := 0
+	if len(node.children) == 0 {
+		deliverable = min(
+			node.queue.Len(), max(0, fq.maxUnacked-fq.unackedByGroup[node.groupKey]),
+		)
+	}
+	fq.deliverable += deliverable - node.deliverable
+	node.deliverable = deliverable
+
 	ready := len(node.children) == 0 &&
 		node.queue.Len() > 0 &&
 		fq.unackedByGroup[node.groupKey] < fq.maxUnacked
@@ -236,14 +260,40 @@ func (fq *FairRoundRobinQueue) refreshLeafReady(node *GroupNode) {
 	}
 }
 
+// groupActive reports whether group holds queued or unacked messages. A group's
+// node can outlive its own messages while a subgroup (group "a" for "a.b") still
+// has some, and removeEmptyChild later prunes it without tracking group, so
+// check the node's own queue rather than whether the node exists.
+func (fq *FairRoundRobinQueue) groupActive(group string) bool {
+	node, ok := fq.groupKeyToLeaf[group]
+	return (ok && node.queue.Len() > 0) || fq.unackedByGroup[group] > 0
+}
+
+// trackActive keeps activeGroups in sync after a mutation of group, which was
+// active before it iff wasActive. Must be called under the write lock.
+func (fq *FairRoundRobinQueue) trackActive(group string, wasActive bool) {
+	active := fq.groupActive(group)
+	if active == wasActive {
+		return
+	}
+	if active {
+		fq.activeGroups++
+	} else {
+		fq.activeGroups--
+	}
+}
+
 func (fq *FairRoundRobinQueue) removeEmptyChild(parent *GroupNode, childName string) {
 	child := parent.children[childName]
 
-	// Drop the child's readiness contribution before it leaves the tree.
+	// Drop the child's readiness and deliverable contributions before it leaves
+	// the tree.
 	if child.ready {
 		child.ready = false
 		fq.readyLeaves--
 	}
+	fq.deliverable -= child.deliverable
+	child.deliverable = 0
 
 	// Remove from linked list
 	current := parent.childrenList.head
@@ -286,6 +336,8 @@ func (fq *FairRoundRobinQueue) Dequeue(ack bool, seed uint64, now time.Time) *It
 	if item == nil {
 		return nil
 	}
+	// The group held the message just popped, so it was active.
+	defer fq.trackActive(item.Group, true)
 
 	// Account for the new unacked slot first so the readiness refresh below sees
 	// the up-to-date count (a group that just hit its limit is no longer ready).
@@ -357,6 +409,8 @@ func (fq *FairRoundRobinQueue) Delete(group string, id uint64) *Item {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
+	defer fq.trackActive(group, fq.groupActive(group))
+
 	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
 		item := leaf.queue.Delete(id)
 		if item != nil {
@@ -395,6 +449,18 @@ func (fq *FairRoundRobinQueue) Len() uint64 {
 	return fq.totalMessages
 }
 
+func (fq *FairRoundRobinQueue) Deliverable() uint64 {
+	fq.mu.RLock()
+	defer fq.mu.RUnlock()
+	return uint64(fq.deliverable)
+}
+
+func (fq *FairRoundRobinQueue) Groups() uint64 {
+	fq.mu.RLock()
+	defer fq.mu.RUnlock()
+	return uint64(fq.activeGroups)
+}
+
 func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
@@ -403,6 +469,7 @@ func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	if !ok {
 		return nil
 	}
+	defer fq.trackActive(group, fq.groupActive(group))
 
 	count--
 	if count <= 0 {
@@ -421,6 +488,8 @@ func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 func (fq *FairRoundRobinQueue) MarkUnacked(group string) {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
+
+	defer fq.trackActive(group, fq.groupActive(group))
 
 	fq.unackedByGroup[group]++
 

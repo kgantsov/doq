@@ -310,6 +310,9 @@ type QueueInfoOutputBody struct {
 	Ready      int64         `json:"ready" doc:"Number of ready messages"`
 	Unacked    int64         `json:"unacked" doc:"Number of unacknowledged messages"`
 	Total      int64         `json:"total" doc:"Total number of messages"`
+
+	Deliverable int64 `json:"deliverable" doc:"Number of ready messages a dequeue can hand out now. Fair queues leave out messages held back by their group's unacked limit, delayed queues those scheduled for later"`
+	Groups      int64 `json:"groups" doc:"Number of groups with queued or unacked messages"`
 }
 
 type QueueInfoOutput struct {
@@ -331,6 +334,9 @@ type QueueOutput struct {
 	Ready      int64         `json:"ready" doc:"Number of ready messages"`
 	Unacked    int64         `json:"unacked" doc:"Number of unacknowledged messages"`
 	Total      int64         `json:"total" doc:"Total number of messages"`
+
+	Deliverable int64 `json:"deliverable" doc:"Number of ready messages a dequeue can hand out now. Fair queues leave out messages held back by their group's unacked limit, delayed queues those scheduled for later"`
+	Groups      int64 `json:"groups" doc:"Number of groups with queued or unacked messages"`
 }
 
 type QueuesOutputBody struct {

@@ -10,7 +10,10 @@ import (
 	"github.com/kgantsov/doq/pkg/config"
 	"github.com/kgantsov/doq/pkg/entity"
 	"github.com/kgantsov/doq/pkg/errors"
+	"github.com/kgantsov/doq/pkg/metrics"
 	"github.com/kgantsov/doq/pkg/storage"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -938,5 +941,133 @@ func TestQueueDeleteInFlightReleasesUnackedSlot(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, uint64(2), m.ID)
 		})
+	}
+}
+
+// TestQueueStatsDeliverable checks that GetStats reports the messages a dequeue
+// can hand out now, leaving out those held back by a group's unacked limit, and
+// that acks, nacks and limit updates keep it current.
+func TestQueueStatsDeliverable(t *testing.T) {
+	for _, strategy := range []string{"WEIGHTED", "ROUND_ROBIN"} {
+		t.Run(strategy, func(t *testing.T) {
+			db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true))
+			require.NoError(t, err)
+			defer db.Close()
+
+			pq := NewQueue(
+				storage.NewBadgerStore(db),
+				&config.Config{Queue: config.QueueConfig{
+					AcknowledgementCheckInterval: 1,
+					QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+				}},
+				nil,
+			)
+			err = pq.CreateQueue("fair", "fair_"+strategy, entity.QueueSettings{
+				Strategy:   strategy,
+				MaxUnacked: 2,
+				AckTimeout: 3600,
+			})
+			require.NoError(t, err)
+
+			for id := uint64(1); id <= 5; id++ {
+				_, err = pq.Enqueue(id, "g1", 10, "msg", nil)
+				require.NoError(t, err)
+			}
+
+			stats := pq.GetStats()
+			assert.Equal(t, int64(5), stats.Ready)
+			assert.Equal(t, int64(2), stats.Deliverable)
+			assert.Equal(t, int64(1), stats.Groups)
+
+			m1, err := pq.Dequeue(false, 0, time.Now())
+			require.NoError(t, err)
+			m2, err := pq.Dequeue(false, 0, time.Now())
+			require.NoError(t, err)
+
+			// g1 is at its limit: 3 ready, none deliverable.
+			stats = pq.GetStats()
+			assert.Equal(t, int64(3), stats.Ready)
+			assert.Equal(t, int64(0), stats.Deliverable)
+			assert.Equal(t, int64(1), stats.Groups)
+
+			require.NoError(t, pq.Ack(m1.ID))
+			assert.Equal(t, int64(1), pq.GetStats().Deliverable)
+
+			// A nack returns the message and frees its slot.
+			require.NoError(t, pq.Nack(m2.ID, 10, nil))
+			stats = pq.GetStats()
+			assert.Equal(t, int64(4), stats.Ready)
+			assert.Equal(t, int64(2), stats.Deliverable)
+
+			require.NoError(t, pq.UpdateQueue(entity.QueueSettings{
+				Strategy:   strategy,
+				MaxUnacked: 0,
+				AckTimeout: 3600,
+			}))
+			assert.Equal(t, int64(4), pq.GetStats().Deliverable)
+		})
+	}
+}
+
+// TestQueuePrometheusDeliverable checks that a limit change refreshes the
+// deliverable gauge and that deleting the queue stops exporting its series.
+func TestQueuePrometheusDeliverable(t *testing.T) {
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true))
+	require.NoError(t, err)
+	defer db.Close()
+
+	// NewPrometheusMetrics registers on the global registry too, so it can only
+	// run once per process; build the vectors by hand instead.
+	labels := []string{"queue_name"}
+	newGauge := func(name string) *prometheus.GaugeVec {
+		return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name}, labels)
+	}
+	newCounter := func(name string) *prometheus.CounterVec {
+		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name}, labels)
+	}
+	m := &metrics.PrometheusMetrics{
+		EnqueueTotal:        newCounter("enqueue_total"),
+		DequeueTotal:        newCounter("dequeue_total"),
+		AckTotal:            newCounter("ack_total"),
+		NackTotal:           newCounter("nack_total"),
+		DroppedTotal:        newCounter("dropped_total"),
+		Messages:            newGauge("messages"),
+		UnackedMessages:     newGauge("unacked_messages"),
+		ReadyMessages:       newGauge("ready_messages"),
+		DeliverableMessages: newGauge("deliverable_messages"),
+		Groups:              newGauge("groups"),
+	}
+
+	cfg := &config.Config{Queue: config.QueueConfig{
+		AcknowledgementCheckInterval: 1,
+		QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+	}}
+	cfg.Prometheus.Enabled = true
+
+	pq := NewQueue(storage.NewBadgerStore(db), cfg, m)
+	settings := entity.QueueSettings{Strategy: "WEIGHTED", MaxUnacked: 2, AckTimeout: 3600}
+	require.NoError(t, pq.CreateQueue("fair", "jobs", settings))
+
+	for id := uint64(1); id <= 4; id++ {
+		_, err = pq.Enqueue(id, "g1", 10, "msg", nil)
+		require.NoError(t, err)
+	}
+	for i := 0; i < 2; i++ {
+		_, err = pq.Dequeue(false, 0, time.Now())
+		require.NoError(t, err)
+	}
+	deliverable := m.DeliverableMessages.WithLabelValues("jobs")
+	assert.Equal(t, float64(0), testutil.ToFloat64(deliverable))
+
+	settings.MaxUnacked = 0
+	require.NoError(t, pq.UpdateQueue(settings))
+	assert.Equal(t, float64(2), testutil.ToFloat64(deliverable))
+
+	require.NoError(t, pq.DeleteQueue())
+	for _, c := range []prometheus.Collector{
+		m.EnqueueTotal, m.DequeueTotal, m.Messages, m.UnackedMessages,
+		m.ReadyMessages, m.DeliverableMessages, m.Groups,
+	} {
+		assert.Equal(t, 0, testutil.CollectAndCount(c))
 	}
 }

@@ -88,6 +88,7 @@ func (qm *QueueManager) Reset() error {
 
 	for _, q := range qm.queues {
 		q.stop()
+		q.deletePrometheusMetrics()
 	}
 	qm.queues = make(map[string]*Queue)
 
