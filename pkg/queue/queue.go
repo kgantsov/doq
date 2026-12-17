@@ -101,6 +101,8 @@ func (q *Queue) Init(queueType, queueName string, settings entity.QueueSettings)
 	case "DELAYED":
 		log.Info().Msg("Using delayed queue")
 		queue = memory.NewDelayedQueue(true)
+	default:
+		return errors.ErrInvalidQueueType
 	}
 
 	q.config = &entity.QueueConfig{
@@ -297,6 +299,13 @@ func (q *Queue) NotifyChan() <-chan struct{} {
 func (q *Queue) CreateQueue(queueType, queueName string, settings entity.QueueSettings) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
+	// Init rejects these too, but only after the queue has been stored.
+	switch strings.ToUpper(queueType) {
+	case "FAIR", "DELAYED":
+	default:
+		return errors.ErrInvalidQueueType
+	}
 
 	if queueType == "delayed" {
 		if settings.Strategy == "WEIGHTED" || settings.Strategy == "ROUND_ROBIN" {

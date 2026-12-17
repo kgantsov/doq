@@ -154,26 +154,35 @@ func weightedOracle(q *FairWeightedQueue) deliverableOracle {
 	}
 }
 
+// roundRobinOracle recounts from the tree what dequeueFromNode can reach: a node
+// other than the root is entered only while its group is under the limit, and a
+// node's own messages (a group that is a prefix of another) only once every
+// child has drained completely.
 func roundRobinOracle(q *FairRoundRobinQueue) deliverableOracle {
 	return func() (int, int) {
 		active := map[string]bool{}
-		deliverable := 0
-		var walk func(node *GroupNode)
-		walk = func(node *GroupNode) {
-			if len(node.children) == 0 {
-				deliverable += min(
-					node.queue.Len(), max(0, q.maxUnacked-q.unackedByGroup[node.groupKey]),
-				)
-				if node.queue.Len() > 0 {
-					active[node.groupKey] = true
-				}
-				return
+		var count func(node *GroupNode) (deliverable int, total int)
+		count = func(node *GroupNode) (int, int) {
+			if node.queue.Len() > 0 {
+				active[node.groupKey] = true
 			}
+			deliverable, total, drains := 0, node.queue.Len(), true
 			for _, child := range node.children {
-				walk(child)
+				d, n := count(child)
+				deliverable += d
+				total += n
+				drains = drains && d == n
 			}
+			unacked := q.unackedByGroup[node.groupKey]
+			if node != q.root && unacked >= q.maxUnacked {
+				return 0, total
+			}
+			if drains {
+				deliverable += min(node.queue.Len(), max(0, q.maxUnacked-unacked))
+			}
+			return deliverable, total
 		}
-		walk(q.root)
+		deliverable, _ := count(q.root)
 		for group, unacked := range q.unackedByGroup {
 			if unacked > 0 {
 				active[group] = true
@@ -181,6 +190,16 @@ func roundRobinOracle(q *FairRoundRobinQueue) deliverableOracle {
 		}
 		return deliverable, len(active)
 	}
+}
+
+// randomGroup returns a group path of depth 1 to 3 over a few names, so some
+// groups are prefixes of others ("c1" and "c1.g0").
+func randomGroup(rng *rand.Rand) string {
+	group := fmt.Sprintf("c%d", rng.Intn(3))
+	for depth := rng.Intn(3); depth > 0; depth-- {
+		group += fmt.Sprintf(".g%d", rng.Intn(3))
+	}
+	return group
 }
 
 // runRandomOps applies random enqueues, dequeues (with and without ack), acks,
@@ -201,10 +220,8 @@ func runRandomOps(
 	var nextID uint64
 	var unacked []string
 
-	// Depth-3 full paths, so no group is a prefix of another (see
-	// refreshLeafReady for why that case may overcount).
 	group := func() string {
-		return fmt.Sprintf("c%d.g%d.u%d", rng.Intn(3), rng.Intn(3), rng.Intn(3))
+		return randomGroup(rng)
 	}
 
 	for step := 0; step < steps; step++ {
@@ -387,6 +404,46 @@ func TestFairWeightedQueueDuplicateReleaseKeepsCount(t *testing.T) {
 // prefix of another: its node outlives its own messages while the subgroup has
 // some, and is pruned along with the subgroup's leaf. Groups must not keep
 // counting it.
+// TestFairRoundRobinQueueDeliverablePrefixGroups covers groups that are prefixes
+// of others: a prefix group's own messages are reached once its subgroups drain,
+// and its unacked limit gates its subgroups too.
+func TestFairRoundRobinQueueDeliverablePrefixGroups(t *testing.T) {
+	t.Run("reached_after_subgroup_drains", func(t *testing.T) {
+		q := NewFairRoundRobinQueue(2)
+		q.Enqueue("a", &Item{ID: 1, Priority: 1})
+		q.Enqueue("a.b", &Item{ID: 2, Priority: 1})
+		assert.Equal(t, uint64(2), q.Deliverable())
+		assert.Equal(t, uint64(2), drain(q))
+	})
+
+	t.Run("stranded_behind_blocked_subgroup", func(t *testing.T) {
+		q := NewFairRoundRobinQueue(1)
+		q.Enqueue("a", &Item{ID: 1, Priority: 1})
+		q.Enqueue("a.b", &Item{ID: 2, Priority: 1})
+		q.Enqueue("a.b", &Item{ID: 3, Priority: 1})
+		// a.b hands out one message and is then at its limit, so it never
+		// drains and a's message stays out of reach.
+		assert.Equal(t, uint64(1), q.Deliverable())
+		assert.Equal(t, uint64(1), drain(q))
+	})
+
+	t.Run("gated_by_prefix_limit", func(t *testing.T) {
+		q := NewFairRoundRobinQueue(1)
+		q.Enqueue("a", &Item{ID: 1, Priority: 1})
+		require.NotNil(t, q.Dequeue(false, 0, time.Now()))
+		q.Enqueue("a.b", &Item{ID: 2, Priority: 1})
+		assert.Equal(t, uint64(0), q.Deliverable())
+		ready, _ := q.PeekReady()
+		assert.False(t, ready)
+		assert.Nil(t, q.Dequeue(false, 0, time.Now()))
+
+		// Acking a's message opens the gate for a.b.
+		require.NoError(t, q.UpdateWeights("a", 1))
+		assert.Equal(t, uint64(1), q.Deliverable())
+		assert.Equal(t, uint64(1), drain(q))
+	})
+}
+
 func TestFairRoundRobinQueueGroupsAfterPrefixGroupPruned(t *testing.T) {
 	q := NewFairRoundRobinQueue(0)
 	q.Enqueue("a", &Item{ID: 1, Priority: 1})

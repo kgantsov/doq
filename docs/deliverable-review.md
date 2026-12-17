@@ -16,7 +16,7 @@ to it), since `updatePrometheusQueueSizes` reads them after every enqueue,
 dequeue, ack and nack.
 
 A code review of the change found nine issues. Eight are fixed; one (the weight
-truncation) is left for a separate ticket. Review of the PR found four more,
+truncation) is left for a separate ticket. Review of the PR found six more,
 all fixed; see [PR review](#pr-review).
 
 ## Findings
@@ -176,7 +176,7 @@ buckets, so part of the difference may be noise.)
 
 ## PR review
 
-Four findings from review on [PR #6](https://github.com/kgantsov/doq/pull/6),
+Six findings from review on [PR #6](https://github.com/kgantsov/doq/pull/6),
 all fixed.
 
 | Finding | Fix |
@@ -185,6 +185,8 @@ all fixed.
 | `Queue.UpdatePriority` changed the item's priority through the shared pointer before calling the in-memory queue, so the delayed queue took the new priority for the old one and moved the wrong count. | `Queue.UpdatePriority` no longer changes the item; the ready queue updates its own. `TestQueueUpdatePriorityDelayedDeliverable`. |
 | The deliverable gauge stayed stale as delayed messages came due, since nothing refreshed it without an operation. | The ack monitor's tick (`acknowledgement_check_interval`, 1s by default) refreshes the gauges, so they lag by at most one tick. `TestQueuePrometheusRefresh/coming_due`. |
 | `Queue.Delete` and `Queue.UpdatePriority` did not refresh the gauges. | Both call `updatePrometheusQueueSizes`. `TestQueuePrometheusRefresh/delete`. |
+| Round-robin: counting only leaves missed a prefix group's own messages. With `a` and `a.b` queued, `Deliverable` said 1, but two dequeues succeed, since draining `a.b` prunes it and makes `a` a leaf. | Each node now caches what its subtree can hand out; see below. `TestFairRoundRobinQueueDeliverablePrefixGroups/reached_after_subgroup_drains`. |
+| Round-robin: the count ignored a prefix group's unacked limit, which `dequeueFromNode` also applies to internal nodes. With `a` unacked at limit 1 and `a.b` queued, `Deliverable` said 1 and `Dequeue` returned nil. | Same change. `TestFairRoundRobinQueueDeliverablePrefixGroups/gated_by_prefix_limit`. |
 
 Two related fixes came out of these:
 
@@ -201,9 +203,42 @@ Two related fixes came out of these:
   takes `q.mu` and skips a stopped queue, and `QueueManager.Reset` now stops
   each queue under `q.mu` too (`Queue.shutdown`).
 
+### Round-robin prefix groups
+
+A group can be a prefix of another (`a` and `a.b`). `dequeueFromNode` enters a
+node other than the root only while the node's group is under its limit, and
+reaches a node's own messages only after every child drains completely and is
+pruned. Each node now caches its subtree's deliverable count and whether that
+leaves messages behind (`blocked`). Its parent keeps the sum of those counts and
+the number of blocked children, so a node is recomputed in O(1)
+(`refreshNode`):
+
+- not the root and its group at the limit: 0;
+- otherwise: its children's sum, plus, if no child is blocked, its own messages
+  up to the room left in its group.
+
+A mutation recomputes the path from its node to the root (`refreshPath`), which
+costs O(depth). An ack or `MarkUnacked` looks the group's node up by path, since
+a prefix node may hold no messages of its own and so have no `groupKeyToLeaf`
+entry. `PeekReady` now reads `deliverable > 0`, replacing the `readyLeaves`
+counter, so it no longer reports ready when a prefix limit blocks every path.
+
+The random-operation tests now use groups of depth 1 to 3, so prefixes occur,
+and check against an oracle that recounts the tree from scratch, and against
+draining the queue. Enqueue, dequeue and `PeekReady` benchmarks did not change
+beyond noise.
+
+### Rollout
+
 The ack-deadline fix changes what an `UpdatePriority` Raft command does to an
 in-flight message, so replicas running old and new code would disagree on its
 ack deadline. Roll it out to the whole cluster before relying on it.
+
+On a weighted queue, an `UpdateQueue` command that changes `max_unacked` now
+recomputes every group's weight at once, while old code waits until each group
+next changes. Replicas running old and new code would then pick different groups
+for the same `Dequeue` command, and their ready and unacked messages diverge. Do
+not change `max_unacked` on a weighted queue until every node runs the new code.
 
 ## Behavior changes
 
@@ -213,6 +248,10 @@ ack deadline. Roll it out to the whole cluster before relying on it.
   as its gauges.
 - A delayed queue's `deliverable` no longer counts messages scheduled for later.
 - The queue gauges also refresh on every ack monitor tick.
+- On a round-robin queue with prefix groups, `deliverable` counts the prefix
+  group's messages that become reachable as its subgroups drain, and leaves out
+  subgroups blocked by the prefix group's limit. `PeekReady` follows the same
+  gating.
 - Changing an in-flight message's priority no longer touches its ack deadline;
   the priority applies when it is redelivered.
 

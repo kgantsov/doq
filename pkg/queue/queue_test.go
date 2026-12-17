@@ -1180,3 +1180,31 @@ func TestQueuePrometheusRefresh(t *testing.T) {
 		}, 5*time.Second, 50*time.Millisecond)
 	})
 }
+
+// TestQueueInvalidType checks that an unknown queue type is rejected before
+// anything is stored, and that one already in the store does not load: a queue
+// without an in-memory queue would panic on the monitor's next tick.
+func TestQueueInvalidType(t *testing.T) {
+	for _, queueType := range []string{"", "priority"} {
+		t.Run(fmt.Sprintf("%q", queueType), func(t *testing.T) {
+			db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+			require.NoError(t, err)
+			defer db.Close()
+
+			cfg := &config.Config{Queue: config.QueueConfig{
+				AcknowledgementCheckInterval: 1,
+				QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+			}}
+			store := storage.NewBadgerStore(db)
+			settings := entity.QueueSettings{Strategy: "ROUND_ROBIN", AckTimeout: 60}
+
+			err = NewQueue(store, cfg, nil).CreateQueue(queueType, "jobs", settings)
+			require.ErrorIs(t, err, errors.ErrInvalidQueueType)
+			_, err = store.LoadQueue("jobs")
+			assert.Error(t, err)
+
+			require.NoError(t, store.CreateQueue(queueType, "jobs", settings))
+			assert.ErrorIs(t, NewQueue(store, cfg, nil).Load("jobs"), errors.ErrInvalidQueueType)
+		})
+	}
+}
