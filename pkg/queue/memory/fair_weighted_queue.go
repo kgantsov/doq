@@ -11,7 +11,8 @@ import (
 )
 
 type FairWeightedQueue struct {
-	maxUnacked int
+	maxUnacked    int
+	totalMessages uint64
 
 	weights        *avl.WeightedAVL
 	unackedByGroup map[string]int
@@ -37,7 +38,8 @@ func CalculateWeight(maxUnacked int, unacked int, queueSize int) int {
 	queueSizeFactor := float64(1)
 	// queueSizeFactor := float64(queueSize) / float64(queueSize+unacked) // Optional: normalizes queue size impact
 	weight := unackedFactor * queueSizeFactor * 10
-	return int(weight)
+	// Below the limit the group must stay selectable, so don't truncate to 0.
+	return max(1, int(weight))
 }
 
 func NewFairWeightedQueue(maxUnacked int) *FairWeightedQueue {
@@ -58,6 +60,14 @@ func (q *FairWeightedQueue) UpdateMaxUnacked(maxUnacked int) error {
 		maxUnacked = math.MaxInt64
 	}
 	q.maxUnacked = maxUnacked
+
+	// The limit decides which groups can be picked, so apply it to all of them
+	// now: a blocked group would otherwise stay blocked until it next changes.
+	for group, queue := range q.queues {
+		q.weights.Update(
+			group, CalculateWeight(q.maxUnacked, q.unackedByGroup[group], queue.Len()),
+		)
+	}
 	return nil
 }
 
@@ -70,6 +80,7 @@ func (q *FairWeightedQueue) Enqueue(group string, item *Item) {
 	}
 
 	heap.Push(q.queues[group], item)
+	q.totalMessages++
 
 	q.weights.Update(
 		group,
@@ -98,6 +109,7 @@ func (q *FairWeightedQueue) Dequeue(ack bool, seed uint64, now time.Time) *Item 
 		log.Debug().Msgf("No item in queue for group %s", selectedGroup)
 		return nil
 	}
+	q.totalMessages--
 
 	if !ack {
 		q.unackedByGroup[selectedGroup]++
@@ -156,6 +168,7 @@ func (q *FairWeightedQueue) Delete(group string, id uint64) *Item {
 	if item == nil {
 		return nil
 	}
+	q.totalMessages--
 
 	// Like Dequeue, only drop the group once it has neither ready nor unacked
 	// messages; dropping it earlier would forget its in-flight messages and let
@@ -189,9 +202,21 @@ func (q *FairWeightedQueue) Len() uint64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	return q.totalMessages
+}
+
+func (q *FairWeightedQueue) Deliverable() uint64 {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+
+	if q.maxUnacked == 0 || q.maxUnacked == math.MaxInt64 {
+		return q.totalMessages // no limit, so nothing is held back
+	}
+
 	var total uint64
-	for _, queue := range q.queues {
-		total += uint64(queue.Len())
+	for group, queue := range q.queues {
+		room := max(0, q.maxUnacked-max(0, q.unackedByGroup[group]))
+		total += uint64(min(queue.Len(), room))
 	}
 	return total
 }

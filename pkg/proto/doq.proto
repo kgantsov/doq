@@ -164,6 +164,7 @@ message GetQueueResponse {
     int64 ready = 5; // Number of messages ready to be dequeued
     int64 unacked = 6; // Number of messages that have been dequeued but not acknowledged
     int64 total = 7; // Total number of messages in the queue
+    int64 deliverable = 8; // Number of ready messages a dequeue could hand out now
 }
 
 message GetQueuesRequest {

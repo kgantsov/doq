@@ -20,13 +20,14 @@ import (
 )
 
 type QueueInfo struct {
-	Name     string
-	Type     string
-	Settings entity.QueueSettings
-	Stats    *metrics.Stats
-	Ready    int64
-	Unacked  int64
-	Total    int64
+	Name        string
+	Type        string
+	Settings    entity.QueueSettings
+	Stats       *metrics.Stats
+	Ready       int64
+	Deliverable int64
+	Unacked     int64
+	Total       int64
 }
 
 // AckTimeoutHandler handles an expired ack deadline for message id in queue
@@ -112,14 +113,19 @@ func (q *Queue) Init(queueType, queueName string, settings entity.QueueSettings)
 }
 
 func (q *Queue) GetStats() *QueueInfo {
+	q.mu.Lock()
+	qc := *q.config
+	q.mu.Unlock()
+
 	return &QueueInfo{
-		Name:     q.config.Name,
-		Type:     q.config.Type,
-		Settings: q.config.Settings,
-		Stats:    q.stats.GetRPS(),
-		Ready:    int64(q.queue.Len()),
-		Unacked:  int64(q.ackQueue.Len()),
-		Total:    int64(q.queue.Len() + q.ackQueue.Len()),
+		Name:        qc.Name,
+		Type:        qc.Type,
+		Settings:    qc.Settings,
+		Stats:       q.stats.GetRPS(),
+		Ready:       int64(q.queue.Len()),
+		Deliverable: int64(q.queue.Deliverable()),
+		Unacked:     int64(q.ackQueue.Len()),
+		Total:       int64(q.queue.Len() + q.ackQueue.Len()),
 	}
 }
 
@@ -505,9 +511,9 @@ func (q *Queue) UpdatePriority(id uint64, newPriority int64) error {
 		return err
 	}
 
-	queueItem.UpdatePriority(newPriority)
-
-	// Update in-memory heap
+	// Leave queueItem alone: the delayed queue needs the old priority to move the
+	// message between its due counts, and an in-flight message's item is in the
+	// ack queue, where Priority is its ack deadline.
 	q.queue.UpdatePriority(group, id, newPriority)
 	return nil
 }
