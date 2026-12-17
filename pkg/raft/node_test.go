@@ -227,6 +227,23 @@ func TestNodeUpdateDeleteQueue(t *testing.T) {
 	assert.Equal(t, int(100), queue.Settings.MaxUnacked)
 	assert.Equal(t, uint32(600), queue.Settings.AckTimeout)
 
+	// Raising the limit unblocks a group that is at the old one.
+	limit := func(maxUnacked int) entity.QueueSettings {
+		return entity.QueueSettings{Strategy: "WEIGHTED", MaxUnacked: maxUnacked, AckTimeout: 600}
+	}
+	require.NoError(t, n.UpdateQueue(queueName, limit(1)))
+	for id := uint64(1); id <= 2; id++ {
+		_, err = n.Enqueue(queueName, id, "g", 10, "message", nil)
+		require.NoError(t, err)
+	}
+	_, err = n.Dequeue(queueName, false)
+	require.NoError(t, err)
+	_, err = n.Dequeue(queueName, false)
+	require.Error(t, err)
+	require.NoError(t, n.UpdateQueue(queueName, limit(2)))
+	_, err = n.Dequeue(queueName, false)
+	assert.NoError(t, err)
+
 	err = n.DeleteQueue(queueName)
 	assert.Nil(t, err)
 

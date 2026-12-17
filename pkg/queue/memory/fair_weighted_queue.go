@@ -60,6 +60,14 @@ func (q *FairWeightedQueue) UpdateMaxUnacked(maxUnacked int) error {
 		maxUnacked = math.MaxInt64
 	}
 	q.maxUnacked = maxUnacked
+
+	// The limit decides which groups can be picked, so apply it to all of them
+	// now: a blocked group would otherwise stay blocked until it next changes.
+	for group, queue := range q.queues {
+		q.weights.Update(
+			group, CalculateWeight(q.maxUnacked, q.unackedByGroup[group], queue.Len()),
+		)
+	}
 	return nil
 }
 

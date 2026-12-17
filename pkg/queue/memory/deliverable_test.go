@@ -79,6 +79,11 @@ func TestFairWeightedQueueLimitIsExact(t *testing.T) {
 			n++
 		}
 		assert.Equal(t, limit, n)
+
+		// Raising the limit makes the blocked group deliverable at once.
+		require.NoError(t, q.UpdateMaxUnacked(limit+5))
+		assert.Equal(t, uint64(5), q.Deliverable())
+		assert.Equal(t, uint64(5), drain(q))
 	}
 }
 
