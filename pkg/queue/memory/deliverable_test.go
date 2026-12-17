@@ -484,8 +484,8 @@ func TestDelayedQueueDeliverableMatchesHeap(t *testing.T) {
 }
 
 // requireDueBucketsConsistent checks a delayed queue's counting state against
-// its messages: due holds those up to the frontier, future the rest per second,
-// and seconds each of future's keys exactly once.
+// its messages: due holds those up to the frontier, and future and seconds hold
+// the same non-empty bucket for each later second, with no empty ones left.
 func requireDueBucketsConsistent(t *testing.T, q *DelayedQueue, step int) {
 	t.Helper()
 
@@ -503,20 +503,36 @@ func requireDueBucketsConsistent(t *testing.T, q *DelayedQueue, step int) {
 	}
 	require.Equal(t, due, q.due, "due at step %d", step)
 
-	seconds := map[int64]bool{}
-	for _, second := range q.seconds {
-		require.False(t, seconds[second], "second %d twice in the heap at step %d", second, step)
-		seconds[second] = true
+	require.Len(t, q.future, len(future), "buckets at step %d", step)
+	require.Len(t, q.seconds, len(future), "heap at step %d", step)
+	for i, bucket := range q.seconds {
+		require.Equal(t, i, bucket.index, "bucket %d index at step %d", bucket.second, step)
+		require.Same(t, q.future[bucket.second], bucket, "bucket %d at step %d", bucket.second, step)
+		require.Equal(t, future[bucket.second], bucket.count, "bucket %d at step %d", bucket.second, step)
 	}
-	for second, count := range q.future {
-		require.Greater(t, second, q.frontier, "bucket not drained at step %d", step)
-		require.True(t, seconds[second], "bucket %d missing from the heap at step %d", second, step)
-		require.Equal(t, future[second], count, "bucket %d at step %d", second, step)
+}
+
+// TestDelayedQueueCancelledMessagesLeaveNoBuckets checks that scheduling and
+// then deleting or rescheduling messages at many distinct future seconds leaves
+// no buckets behind: their memory follows the live messages, not the history.
+func TestDelayedQueueCancelledMessagesLeaveNoBuckets(t *testing.T) {
+	q := NewDelayedQueue(true)
+	now := time.Now().Unix()
+
+	for i := 0; i < 1000; i++ {
+		id := uint64(i + 1)
+		q.Enqueue("", &Item{ID: id, Priority: now + 3600 + int64(i)})
+		if i%2 == 0 {
+			require.NotNil(t, q.Delete("", id))
+		} else {
+			// Due now: the message stays, its future bucket must go.
+			q.UpdatePriority("", id, now-1)
+		}
 	}
-	for second, count := range future {
-		require.Equal(t, count, q.future[second], "bucket %d at step %d", second, step)
-	}
-	require.Len(t, q.seconds, len(q.future), "step %d", step)
+
+	assert.Empty(t, q.future)
+	assert.Empty(t, q.seconds)
+	assert.Equal(t, uint64(500), q.Deliverable())
 }
 
 // TestDelayedQueueDeliverableClockSteps checks Deliverable when the clock moves

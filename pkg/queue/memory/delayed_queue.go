@@ -13,22 +13,28 @@ type DelayedQueue struct {
 
 	// A min-first queue counts its due messages for Deliverable without walking
 	// the heap: due counts the messages with Priority <= frontier (a Unix
-	// second), and future counts the rest per second, with seconds a min-heap of
-	// future's keys. As time passes, advance moves the buckets that came due
-	// into due, so each message moves once. A bucket emptied by a delete stays
-	// in future at 0 until its second passes, so seconds never holds a key
-	// twice.
+	// second), and future holds a bucket per later second that has messages,
+	// with seconds a min-heap of the same buckets. As time passes, advance moves
+	// the buckets that came due into due, so each message moves once. A bucket
+	// that empties leaves both at once, so their size follows the live messages.
 	due      int
 	frontier int64
-	future   map[int64]int
-	seconds  int64Heap
+	future   map[int64]*dueBucket
+	seconds  bucketHeap
+}
+
+// dueBucket counts a delayed queue's messages scheduled for one second.
+type dueBucket struct {
+	second int64
+	count  int
+	index  int // position in bucketHeap, for heap.Remove
 }
 
 func NewDelayedQueue(minFirst bool) *DelayedQueue {
 	return &DelayedQueue{
 		queue:    NewPriorityMemoryQueue(minFirst),
 		frontier: math.MinInt64,
-		future:   make(map[int64]int),
+		future:   make(map[int64]*dueBucket),
 	}
 }
 
@@ -58,20 +64,33 @@ func (pq *DelayedQueue) track(priority int64, delta int) {
 		pq.due += delta
 		return
 	}
-	if _, ok := pq.future[priority]; !ok {
-		heap.Push(&pq.seconds, priority)
+	pq.addFuture(priority, delta)
+}
+
+// addFuture adds delta to the bucket of second, creating it, or dropping it once
+// it is empty. Must be called under the write lock.
+func (pq *DelayedQueue) addFuture(second int64, delta int) {
+	bucket, ok := pq.future[second]
+	if !ok {
+		bucket = &dueBucket{second: second}
+		pq.future[second] = bucket
+		heap.Push(&pq.seconds, bucket)
 	}
-	pq.future[priority] += delta
+	bucket.count += delta
+	if bucket.count == 0 {
+		heap.Remove(&pq.seconds, bucket.index)
+		delete(pq.future, second)
+	}
 }
 
 // advance moves the buckets of every second up to now into due and moves the
 // frontier to now. It never moves the frontier back; see deliverableAt for a
 // clock that does. Must be called under the write lock.
 func (pq *DelayedQueue) advance(now int64) {
-	for len(pq.seconds) > 0 && pq.seconds[0] <= now {
-		second := heap.Pop(&pq.seconds).(int64)
-		pq.due += pq.future[second]
-		delete(pq.future, second)
+	for len(pq.seconds) > 0 && pq.seconds[0].second <= now {
+		bucket := heap.Pop(&pq.seconds).(*dueBucket)
+		pq.due += bucket.count
+		delete(pq.future, bucket.second)
 	}
 	pq.frontier = max(pq.frontier, now)
 }
@@ -81,17 +100,14 @@ func (pq *DelayedQueue) advance(now int64) {
 func (pq *DelayedQueue) recount(now int64) {
 	pq.due = 0
 	pq.frontier = now
-	pq.future = make(map[int64]int)
+	pq.future = make(map[int64]*dueBucket)
 	pq.seconds = nil
 	for _, item := range pq.queue.items {
 		if item.Priority <= now {
 			pq.due++
 			continue
 		}
-		if _, ok := pq.future[item.Priority]; !ok {
-			heap.Push(&pq.seconds, item.Priority)
-		}
-		pq.future[item.Priority]++
+		pq.addFuture(item.Priority, 1)
 	}
 }
 
@@ -217,18 +233,30 @@ func (pq *DelayedQueue) deliverableAt(now int64) int {
 	return pq.due
 }
 
-// int64Heap is a min-heap of int64s, for container/heap.
-type int64Heap []int64
+// bucketHeap is a min-heap of buckets by second, for container/heap. It keeps
+// each bucket's index current so a bucket can be removed from the middle.
+type bucketHeap []*dueBucket
 
-func (h int64Heap) Len() int           { return len(h) }
-func (h int64Heap) Less(i, j int) bool { return h[i] < h[j] }
-func (h int64Heap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *int64Heap) Push(x any)        { *h = append(*h, x.(int64)) }
-func (h *int64Heap) Pop() any {
+func (h bucketHeap) Len() int           { return len(h) }
+func (h bucketHeap) Less(i, j int) bool { return h[i].second < h[j].second }
+func (h bucketHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *bucketHeap) Push(x any) {
+	bucket := x.(*dueBucket)
+	bucket.index = len(*h)
+	*h = append(*h, bucket)
+}
+
+func (h *bucketHeap) Pop() any {
 	old := *h
-	x := old[len(old)-1]
+	bucket := old[len(old)-1]
+	old[len(old)-1] = nil
 	*h = old[:len(old)-1]
-	return x
+	return bucket
 }
 
 // Groups is always 0: delayed queues do not group messages.

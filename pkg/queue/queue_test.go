@@ -1016,27 +1016,7 @@ func TestQueuePrometheusDeliverable(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
-	// NewPrometheusMetrics registers on the global registry too, so it can only
-	// run once per process; build the vectors by hand instead.
-	labels := []string{"queue_name"}
-	newGauge := func(name string) *prometheus.GaugeVec {
-		return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name}, labels)
-	}
-	newCounter := func(name string) *prometheus.CounterVec {
-		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name}, labels)
-	}
-	m := &metrics.PrometheusMetrics{
-		EnqueueTotal:        newCounter("enqueue_total"),
-		DequeueTotal:        newCounter("dequeue_total"),
-		AckTotal:            newCounter("ack_total"),
-		NackTotal:           newCounter("nack_total"),
-		DroppedTotal:        newCounter("dropped_total"),
-		Messages:            newGauge("messages"),
-		UnackedMessages:     newGauge("unacked_messages"),
-		ReadyMessages:       newGauge("ready_messages"),
-		DeliverableMessages: newGauge("deliverable_messages"),
-		Groups:              newGauge("groups"),
-	}
+	m := newTestPrometheusMetrics()
 
 	cfg := &config.Config{Queue: config.QueueConfig{
 		AcknowledgementCheckInterval: 1,
@@ -1070,4 +1050,133 @@ func TestQueuePrometheusDeliverable(t *testing.T) {
 	} {
 		assert.Equal(t, 0, testutil.CollectAndCount(c))
 	}
+}
+
+// newTestPrometheusMetrics builds queue metrics on no registry: the real
+// NewPrometheusMetrics also registers on the global registry, so it can only run
+// once per process.
+func newTestPrometheusMetrics() *metrics.PrometheusMetrics {
+	labels := []string{"queue_name"}
+	newGauge := func(name string) *prometheus.GaugeVec {
+		return prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: name}, labels)
+	}
+	newCounter := func(name string) *prometheus.CounterVec {
+		return prometheus.NewCounterVec(prometheus.CounterOpts{Name: name}, labels)
+	}
+	return &metrics.PrometheusMetrics{
+		EnqueueTotal:        newCounter("enqueue_total"),
+		DequeueTotal:        newCounter("dequeue_total"),
+		AckTotal:            newCounter("ack_total"),
+		NackTotal:           newCounter("nack_total"),
+		DroppedTotal:        newCounter("dropped_total"),
+		Messages:            newGauge("messages"),
+		UnackedMessages:     newGauge("unacked_messages"),
+		ReadyMessages:       newGauge("ready_messages"),
+		DeliverableMessages: newGauge("deliverable_messages"),
+		Groups:              newGauge("groups"),
+	}
+}
+
+// newTestPrometheusQueue creates a queue with Prometheus enabled and a 1s
+// monitor tick.
+func newTestPrometheusQueue(
+	t *testing.T, queueType, name string, settings entity.QueueSettings,
+) (*Queue, *metrics.PrometheusMetrics) {
+	t.Helper()
+
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+
+	cfg := &config.Config{Queue: config.QueueConfig{
+		AcknowledgementCheckInterval: 1,
+		QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+	}}
+	cfg.Prometheus.Enabled = true
+
+	m := newTestPrometheusMetrics()
+	pq := NewQueue(storage.NewBadgerStore(db), cfg, m)
+	require.NoError(t, pq.CreateQueue(queueType, name, settings))
+	t.Cleanup(func() {
+		pq.DeleteQueue()
+		db.Close()
+	})
+	return pq, m
+}
+
+// TestQueueUpdatePriorityDelayedDeliverable reschedules a delayed message into
+// the past and back. The delayed queue needs the message's old priority to move
+// it between its due counts, so Queue.UpdatePriority must not change the item
+// before handing the new priority over.
+func TestQueueUpdatePriorityDelayedDeliverable(t *testing.T) {
+	pq, m := newTestPrometheusQueue(t, "delayed", "scheduled", entity.QueueSettings{AckTimeout: 3600})
+	deliverable := m.DeliverableMessages.WithLabelValues("scheduled")
+	now := time.Now().Unix()
+
+	msg, err := pq.Enqueue(1, "default", now+3600, "msg", nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), pq.GetStats().Deliverable)
+	assert.Equal(t, float64(0), testutil.ToFloat64(deliverable))
+
+	require.NoError(t, pq.UpdatePriority(msg.ID, now-1))
+	assert.Equal(t, int64(1), pq.GetStats().Deliverable)
+	assert.Equal(t, float64(1), testutil.ToFloat64(deliverable))
+
+	require.NoError(t, pq.UpdatePriority(msg.ID, now+3600))
+	assert.Equal(t, int64(0), pq.GetStats().Deliverable)
+	assert.Equal(t, float64(0), testutil.ToFloat64(deliverable))
+}
+
+// TestQueueUpdatePriorityInFlightKeepsAckDeadline changes the priority of an
+// unacked message. Its ack queue entry holds the ack deadline, which must stay
+// as it was; the new priority applies when the message is redelivered.
+func TestQueueUpdatePriorityInFlightKeepsAckDeadline(t *testing.T) {
+	pq, _ := newTestPrometheusQueue(t, "fair", "in_flight", entity.QueueSettings{
+		Strategy: "ROUND_ROBIN", MaxUnacked: 2, AckTimeout: 3600,
+	})
+
+	_, err := pq.Enqueue(1, "g1", 10, "msg", nil)
+	require.NoError(t, err)
+	msg, err := pq.Dequeue(false, 0, time.Now())
+	require.NoError(t, err)
+
+	deadline := pq.ackQueue.Get("default", msg.ID).Priority
+	require.NoError(t, pq.UpdatePriority(msg.ID, 99))
+	assert.Equal(t, deadline, pq.ackQueue.Get("default", msg.ID).Priority)
+
+	require.NoError(t, pq.Nack(msg.ID, 0, nil))
+	item := pq.queue.Get("g1", msg.ID)
+	require.NotNil(t, item)
+	assert.Equal(t, int64(99), item.Priority)
+}
+
+// TestQueuePrometheusRefresh checks that the gauges follow a delete and a
+// priority change, and that a delayed message coming due shows up on the
+// monitor's tick without any operation.
+func TestQueuePrometheusRefresh(t *testing.T) {
+	t.Run("delete", func(t *testing.T) {
+		pq, m := newTestPrometheusQueue(t, "fair", "jobs", entity.QueueSettings{
+			Strategy: "WEIGHTED", MaxUnacked: 2, AckTimeout: 3600,
+		})
+		msg, err := pq.Enqueue(1, "g1", 10, "msg", nil)
+		require.NoError(t, err)
+		assert.Equal(t, float64(1), testutil.ToFloat64(m.Groups.WithLabelValues("jobs")))
+
+		require.NoError(t, pq.Delete(msg.ID))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.Groups.WithLabelValues("jobs")))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.DeliverableMessages.WithLabelValues("jobs")))
+		assert.Equal(t, float64(0), testutil.ToFloat64(m.Messages.WithLabelValues("jobs")))
+	})
+
+	t.Run("coming_due", func(t *testing.T) {
+		pq, m := newTestPrometheusQueue(t, "delayed", "scheduled", entity.QueueSettings{AckTimeout: 3600})
+		deliverable := m.DeliverableMessages.WithLabelValues("scheduled")
+
+		_, err := pq.Enqueue(1, "default", time.Now().Unix()+1, "msg", nil)
+		require.NoError(t, err)
+		assert.Equal(t, float64(0), testutil.ToFloat64(deliverable))
+
+		assert.Eventually(t, func() bool {
+			return testutil.ToFloat64(deliverable) == 1
+		}, 5*time.Second, 50*time.Millisecond)
+	})
 }

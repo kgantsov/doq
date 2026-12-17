@@ -170,10 +170,27 @@ func (q *Queue) monitorAckQueue() {
 		select {
 		case <-ticker.C:
 			q.expireAcks()
+			q.refreshPrometheusQueueSizes()
 		case <-q.ackQueueMonitoringChan:
 			return
 		}
 	}
+}
+
+// refreshPrometheusQueueSizes refreshes the gauges on the monitor's tick, since
+// delayed messages become deliverable as time passes, with no operation to
+// refresh them. It holds q.mu and skips a stopped queue, so it cannot export
+// the series again after DeleteQueue or shutdown removed them.
+func (q *Queue) refreshPrometheusQueueSizes() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	select {
+	case <-q.ackQueueMonitoringChan:
+		return
+	default:
+	}
+	q.updatePrometheusQueueSizes()
 }
 
 // expireAcks hands every message whose ack deadline has passed to the ack
@@ -363,6 +380,16 @@ func (q *Queue) DeleteQueue() error {
 	return nil
 }
 
+// shutdown stops the queue and removes its series without deleting its data,
+// for a manager that drops every queue before restoring a snapshot.
+func (q *Queue) shutdown() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.stop()
+	q.deletePrometheusMetrics()
+}
+
 // deletePrometheusMetrics stops exporting the queue's series, so a queue that
 // is gone does not keep reporting its last values.
 func (q *Queue) deletePrometheusMetrics() {
@@ -516,6 +543,8 @@ func (q *Queue) Delete(id uint64) error {
 		q.queue.UpdateWeights(group, id)
 	}
 
+	q.updatePrometheusQueueSizes()
+
 	return nil
 }
 
@@ -540,10 +569,15 @@ func (q *Queue) UpdatePriority(id uint64, newPriority int64) error {
 		return err
 	}
 
-	queueItem.UpdatePriority(newPriority)
-
-	// Update in-memory heap
+	// Leave queueItem alone: the ready queue updates its own item, and needs the
+	// old priority to do so (the delayed queue moves the message between due
+	// counts). An in-flight message's item is in the ack queue, where Priority is
+	// its ack deadline; it takes the new priority from storage when it is
+	// redelivered.
 	q.queue.UpdatePriority(group, id, newPriority)
+
+	q.updatePrometheusQueueSizes()
+
 	return nil
 }
 

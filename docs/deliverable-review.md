@@ -16,7 +16,8 @@ to it), since `updatePrometheusQueueSizes` reads them after every enqueue,
 dequeue, ack and nack.
 
 A code review of the change found nine issues. Eight are fixed; one (the weight
-truncation) is left for a separate ticket.
+truncation) is left for a separate ticket. Review of the PR found four more,
+all fixed; see [PR review](#pr-review).
 
 ## Findings
 
@@ -147,8 +148,11 @@ Option 2 would only be worth it for questions option 1 cannot answer, such as
 - `track` handles every mutation. It also calls `advance` with the current time,
   so buckets drain even when nothing calls `Deliverable` (Prometheus off, no
   stats requests); otherwise the map would grow with uptime.
-- A bucket emptied by a delete stays in the map at 0 until its second passes,
-  so the heap of seconds never holds a key twice.
+- A bucket that empties (its messages deleted or rescheduled) leaves the map
+  and the heap at once; each bucket keeps its heap index for `heap.Remove`. So
+  the buckets follow the live messages, not past cancellations.
+- `DelayedQueue.UpdatePriority` needs the message's old priority to move it
+  between counts, so `Queue.UpdatePriority` must not change the item first.
 - The clock is `time.Now()`, as in `PeekReady`. The count is for reporting
   only, so it does not need the Raft log's time.
 - The ack queue (`NewDelayedQueue(false)`) keeps no counting state and reports
@@ -163,10 +167,43 @@ operation is an enqueue, a dequeue and a `Deliverable` call, as
 | | ns/op | Slowest `Deliverable` | allocs/op |
 |-|-------|-----------------------|-----------|
 | Heap walk | 1,961–2,020 | 8.6–9.4 ms | 1 |
-| Option 1 | 2,084–2,093 | 24–43 µs | 1 |
+| Option 1 | 2,219–2,277 | 30–46 µs | 1 |
 
-Option 1 removes the once-a-second stall for about 4% on the average operation,
-spent on reading the clock and updating the map.
+Option 1 removes the once-a-second stall for about 10% on the average operation,
+spent on reading the clock and updating the buckets. (The first version, which
+kept emptied buckets, measured 2,084–2,093 ns/op; the loop does not empty
+buckets, so part of the difference may be noise.)
+
+## PR review
+
+Four findings from review on [PR #6](https://github.com/kgantsov/doq/pull/6),
+all fixed.
+
+| Finding | Fix |
+|---------|-----|
+| Empty future buckets stayed until their second passed, so scheduling and cancelling messages at many distinct future seconds grew memory with history, not live messages. | A bucket leaves the map and the heap as soon as it empties (`addFuture`, indexed `bucketHeap`). `TestDelayedQueueCancelledMessagesLeaveNoBuckets`. |
+| `Queue.UpdatePriority` changed the item's priority through the shared pointer before calling the in-memory queue, so the delayed queue took the new priority for the old one and moved the wrong count. | `Queue.UpdatePriority` no longer changes the item; the ready queue updates its own. `TestQueueUpdatePriorityDelayedDeliverable`. |
+| The deliverable gauge stayed stale as delayed messages came due, since nothing refreshed it without an operation. | The ack monitor's tick (`acknowledgement_check_interval`, 1s by default) refreshes the gauges, so they lag by at most one tick. `TestQueuePrometheusRefresh/coming_due`. |
+| `Queue.Delete` and `Queue.UpdatePriority` did not refresh the gauges. | Both call `updatePrometheusQueueSizes`. `TestQueuePrometheusRefresh/delete`. |
+
+Two related fixes came out of these:
+
+- **In-flight priority changes overwrote the ack deadline.** For an unacked
+  message the item `Queue.UpdatePriority` changed was the ack queue's, whose
+  priority is the ack deadline, and it did so without fixing the heap. The
+  message timed out at the wrong time and could break the ack queue's order.
+  Dropping the line fixes it; the new priority applies when the message is
+  redelivered, which reads it from storage.
+  `TestQueueUpdatePriorityInFlightKeepsAckDeadline`.
+- **The tick could export a deleted queue's series again.** `DeleteQueue`
+  closes the monitor's channel without waiting for the goroutine, so a tick in
+  progress could set the gauges after their series were removed. The refresh
+  takes `q.mu` and skips a stopped queue, and `QueueManager.Reset` now stops
+  each queue under `q.mu` too (`Queue.shutdown`).
+
+The ack-deadline fix changes what an `UpdatePriority` Raft command does to an
+in-flight message, so replicas running old and new code would disagree on its
+ack deadline. Roll it out to the whole cluster before relying on it.
 
 ## Behavior changes
 
@@ -175,6 +212,9 @@ spent on reading the clock and updating the map.
 - Deleting a queue or restoring a snapshot removes the queue's counters as well
   as its gauges.
 - A delayed queue's `deliverable` no longer counts messages scheduled for later.
+- The queue gauges also refresh on every ack monitor tick.
+- Changing an in-flight message's priority no longer touches its ack deadline;
+  the priority applies when it is redelivered.
 
 ## Open
 
