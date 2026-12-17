@@ -176,10 +176,15 @@ func (qm *QueueManager) GetQueue(queueName string) (*Queue, error) {
 
 func (qm *QueueManager) GetQueues() []*QueueInfo {
 	qm.mu.Lock()
-	defer qm.mu.Unlock()
-
-	queues := make([]*QueueInfo, 0, len(qm.queues))
+	all := make([]*Queue, 0, len(qm.queues))
 	for _, queue := range qm.queues {
+		all = append(all, queue)
+	}
+	qm.mu.Unlock()
+
+	// Count without the lock: every operation on any queue needs it.
+	queues := make([]*QueueInfo, 0, len(all))
+	for _, queue := range all {
 		queues = append(queues, queue.GetStats())
 	}
 

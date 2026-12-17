@@ -395,6 +395,38 @@ func (fq *FairRoundRobinQueue) Len() uint64 {
 	return fq.totalMessages
 }
 
+func (fq *FairRoundRobinQueue) Deliverable() uint64 {
+	fq.mu.RLock()
+	defer fq.mu.RUnlock()
+
+	if fq.maxUnacked == math.MaxInt64 {
+		return fq.totalMessages // no limit, so nothing is held back
+	}
+
+	total, _ := fq.deliverable(fq.root)
+	return uint64(total)
+}
+
+// deliverable counts the messages dequeueFromNode could hand out from node's
+// subtree, and reports whether it would leave any behind. A node's own messages
+// are only reached once its children are drained.
+func (fq *FairRoundRobinQueue) deliverable(node *GroupNode) (total int, blocked bool) {
+	room := fq.maxUnacked - fq.unackedByGroup[node.groupKey]
+	if node != fq.root && room <= 0 {
+		return 0, true
+	}
+	for _, child := range node.children {
+		n, b := fq.deliverable(child)
+		total += n
+		blocked = blocked || b
+	}
+	if blocked {
+		return total, true
+	}
+	own := min(node.queue.Len(), room)
+	return total + own, own < node.queue.Len()
+}
+
 func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()

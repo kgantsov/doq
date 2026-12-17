@@ -16,6 +16,10 @@ type MemoryQueue interface {
 	Delete(group string, id uint64) *Item
 	UpdatePriority(group string, id uint64, priority int64)
 	Len() uint64
+	// Deliverable is the number of queued messages a dequeue could hand out
+	// now: without those held back by their group's unacked limit or scheduled
+	// for later.
+	Deliverable() uint64
 	UpdateWeights(group string, id uint64) error
 	// MarkUnacked records one more in-flight (unacked) message for group, as a
 	// Dequeue(ack=false) would, without removing anything from the queue. It is
