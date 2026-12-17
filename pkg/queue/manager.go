@@ -87,7 +87,7 @@ func (qm *QueueManager) Reset() error {
 	defer qm.mu.Unlock()
 
 	for _, q := range qm.queues {
-		q.stop()
+		q.shutdown()
 	}
 	qm.queues = make(map[string]*Queue)
 
@@ -115,7 +115,11 @@ func (qm *QueueManager) CreateQueue(queueType, queueName string, settings entity
 	return q, nil
 }
 
-func (qm *QueueManager) UpdateQueue(queueName string, settings entity.QueueSettings) error {
+// UpdateQueue changes a queue's settings. See Queue.UpdateQueue for
+// recomputeWeights.
+func (qm *QueueManager) UpdateQueue(
+	queueName string, settings entity.QueueSettings, recomputeWeights bool,
+) error {
 	qm.mu.Lock()
 	defer qm.mu.Unlock()
 
@@ -125,7 +129,7 @@ func (qm *QueueManager) UpdateQueue(queueName string, settings entity.QueueSetti
 		q.Load(queueName)
 	}
 
-	err := q.UpdateQueue(settings)
+	err := q.UpdateQueue(settings, recomputeWeights)
 	if err != nil {
 		return err
 	}

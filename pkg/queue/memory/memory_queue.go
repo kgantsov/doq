@@ -27,4 +27,11 @@ type MemoryQueue interface {
 	// (delayed queues); it is 0 when the queue is empty or readiness depends on
 	// an external event (e.g. an ack freeing an unacked slot).
 	PeekReady() (ready bool, nextReadyIn time.Duration)
+	// Deliverable reports how many messages repeated Dequeue(ack=false) calls
+	// would hand out right now, before any ack. For fair queues that is each
+	// group's queued messages up to the room left under its unacked limit, so
+	// messages held back by the limit are not counted.
+	Deliverable() uint64
+	// Groups reports how many groups hold queued or unacked messages.
+	Groups() uint64
 }

@@ -83,7 +83,7 @@ func (f *FSM) Apply(raftLog *raft.Log) interface{} {
 	case *pb.RaftCommand_CreateQueue:
 		return f.applyCreateQueue(command)
 	case *pb.RaftCommand_UpdateQueue:
-		return f.applyUpdateQueue(command)
+		return f.applyUpdateQueue(command, c.RecomputeWeights)
 	case *pb.RaftCommand_DeleteQueue:
 		return f.applyDeleteQueue(command)
 	default:
@@ -519,7 +519,9 @@ func (f *FSM) applyCreateQueue(payload *pb.RaftCommand_CreateQueue) *FSMResponse
 	}
 }
 
-func (f *FSM) applyUpdateQueue(payload *pb.RaftCommand_UpdateQueue) *FSMResponse {
+func (f *FSM) applyUpdateQueue(
+	payload *pb.RaftCommand_UpdateQueue, recomputeWeights bool,
+) *FSMResponse {
 	log.Info().
 		Str("component", "fsm").
 		Msgf(
@@ -536,6 +538,7 @@ func (f *FSM) applyUpdateQueue(payload *pb.RaftCommand_UpdateQueue) *FSMResponse
 			AckTimeout:    payload.UpdateQueue.Settings.AckTimeout,
 			DeliveryLimit: payload.UpdateQueue.Settings.DeliveryLimit,
 		},
+		recomputeWeights,
 	)
 	if err != nil {
 		log.Error().

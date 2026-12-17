@@ -20,7 +20,8 @@ func mapError(detail string, err error) error {
 		errors.Is(err, doqerrors.ErrMessageNotFound),
 		errors.Is(err, doqerrors.ErrEmptyQueue):
 		return huma.Error404NotFound(detail, err)
-	case errors.Is(err, doqerrors.ErrInvalidStrategy),
+	case errors.Is(err, doqerrors.ErrInvalidQueueType),
+		errors.Is(err, doqerrors.ErrInvalidStrategy),
 		errors.Is(err, doqerrors.ErrInvalidAckTimeout),
 		errors.Is(err, doqerrors.ErrInvalidMaxUnacked),
 		errors.Is(err, doqerrors.ErrInvalidQueueSettings):

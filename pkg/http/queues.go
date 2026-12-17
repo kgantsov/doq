@@ -118,6 +118,9 @@ func (h *Handler) Queues(ctx context.Context, input *QueuesInput) (*QueuesOutput
 			Ready:      queue.Ready,
 			Unacked:    queue.Unacked,
 			Total:      queue.Total,
+
+			Deliverable: queue.Deliverable,
+			Groups:      queue.Groups,
 		})
 	}
 
@@ -162,6 +165,9 @@ func (h *Handler) QueueInfo(ctx context.Context, input *QueueInfoInput) (*QueueI
 			Ready:      queueInfo.Ready,
 			Unacked:    queueInfo.Unacked,
 			Total:      queueInfo.Total,
+
+			Deliverable: queueInfo.Deliverable,
+			Groups:      queueInfo.Groups,
 		},
 	}
 

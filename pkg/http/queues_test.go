@@ -147,9 +147,11 @@ func TestGetQueues(t *testing.T) {
 				AckRPS:     1.2,
 				NackRPS:    2.3,
 			},
-			Ready:   123,
-			Unacked: 456,
-			Total:   789,
+			Ready:       123,
+			Unacked:     456,
+			Total:       789,
+			Deliverable: 42,
+			Groups:      7,
 		},
 	})
 
@@ -170,6 +172,8 @@ func TestGetQueues(t *testing.T) {
 	assert.Equal(t, int64(123), queuesOutput.Queues[0].Ready)
 	assert.Equal(t, int64(456), queuesOutput.Queues[0].Unacked)
 	assert.Equal(t, int64(789), queuesOutput.Queues[0].Total)
+	assert.Equal(t, int64(42), queuesOutput.Queues[0].Deliverable)
+	assert.Equal(t, int64(7), queuesOutput.Queues[0].Groups)
 }
 
 func TestGetQueue(t *testing.T) {
@@ -201,9 +205,11 @@ func TestGetQueue(t *testing.T) {
 			AckRPS:     1.2,
 			NackRPS:    2.3,
 		},
-		Ready:   123,
-		Unacked: 456,
-		Total:   789,
+		Ready:       123,
+		Unacked:     456,
+		Total:       789,
+		Deliverable: 42,
+		Groups:      7,
 	}, nil)
 
 	resp := api.Get("/API/v1/queues/test-queue-1")
@@ -222,6 +228,8 @@ func TestGetQueue(t *testing.T) {
 	assert.Equal(t, int64(123), queueOutput.Ready)
 	assert.Equal(t, int64(456), queueOutput.Unacked)
 	assert.Equal(t, int64(789), queueOutput.Total)
+	assert.Equal(t, int64(42), queueOutput.Deliverable)
+	assert.Equal(t, int64(7), queueOutput.Groups)
 }
 
 // TestCreateQueueWithDeliveryLimit checks delivery_limit is accepted on create
