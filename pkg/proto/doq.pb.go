@@ -2474,9 +2474,14 @@ type RaftCommand struct {
 	//	*RaftCommand_LeaderConfigChange
 	//	*RaftCommand_Touch
 	//	*RaftCommand_AckTimeout
-	Cmd           isRaftCommand_Cmd `protobuf_oneof:"cmd"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Cmd isRaftCommand_Cmd `protobuf_oneof:"cmd"`
+	// Set on every new updateQueue command: a limit change recomputes every
+	// group's weight on a weighted queue. Log entries from before this field
+	// lack it and must replay as they were first applied, with the weights left
+	// alone, or the dequeues after them would pick different messages.
+	RecomputeWeights bool `protobuf:"varint,16,opt,name=recomputeWeights,proto3" json:"recomputeWeights,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RaftCommand) Reset() {
@@ -2649,6 +2654,13 @@ func (x *RaftCommand) GetAckTimeout() *AckTimeoutRequest {
 		}
 	}
 	return nil
+}
+
+func (x *RaftCommand) GetRecomputeWeights() bool {
+	if x != nil {
+		return x.RecomputeWeights
+	}
+	return false
 }
 
 type isRaftCommand_Cmd interface {
@@ -2933,7 +2945,7 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"A\n" +
 	"\x11AckTimeoutRequest\x12\x1c\n" +
 	"\tqueueName\x18\x01 \x01(\tR\tqueueName\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\x04R\x02id\"\xcc\x06\n" +
+	"\x02id\x18\x02 \x01(\x04R\x02id\"\xf8\x06\n" +
 	"\vRaftCommand\x12=\n" +
 	"\vcreateQueue\x18\x01 \x01(\v2\x19.queue.CreateQueueRequestH\x00R\vcreateQueue\x12=\n" +
 	"\vupdateQueue\x18\x02 \x01(\v2\x19.queue.UpdateQueueRequestH\x00R\vupdateQueue\x12=\n" +
@@ -2952,7 +2964,8 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\x05touch\x18\x0e \x01(\v2\x13.queue.TouchRequestH\x00R\x05touch\x12:\n" +
 	"\n" +
 	"ackTimeout\x18\x0f \x01(\v2\x18.queue.AckTimeoutRequestH\x00R\n" +
-	"ackTimeoutB\x05\n" +
+	"ackTimeout\x12*\n" +
+	"\x10recomputeWeights\x18\x10 \x01(\bR\x10recomputeWeightsB\x05\n" +
 	"\x03cmd2\xe9\a\n" +
 	"\x03DOQ\x12D\n" +
 	"\vGenerateIDs\x12\x19.queue.GenerateIDsRequest\x1a\x1a.queue.GenerateIDsResponse\x12D\n" +

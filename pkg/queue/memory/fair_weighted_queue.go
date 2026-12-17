@@ -98,6 +98,35 @@ func (q *FairWeightedQueue) UpdateMaxUnacked(maxUnacked int) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	q.setMaxUnacked(maxUnacked)
+
+	// The limit applies to every group, so recompute every weight. A replica
+	// restored from a snapshot computes its weights with the new limit, so a
+	// live one must too or the two would pick different groups for the same
+	// seed. Sample depends only on each key's weight, not on the order the keys
+	// are updated in.
+	for group, queue := range q.queues {
+		q.weights.Update(
+			group, CalculateWeight(q.maxUnacked, q.unackedByGroup[group], queue.Len()),
+		)
+	}
+	return nil
+}
+
+// UpdateMaxUnackedKeepWeights changes the limit but leaves each group's weight
+// as it is until the group next changes. Raft commands from before
+// RaftCommand.recomputeWeights were applied this way, and replaying them must
+// lead to the same dequeues.
+func (q *FairWeightedQueue) UpdateMaxUnackedKeepWeights(maxUnacked int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.setMaxUnacked(maxUnacked)
+}
+
+// setMaxUnacked sets the limit and recounts the deliverable total, but leaves
+// the weights alone. Must be called under the lock.
+func (q *FairWeightedQueue) setMaxUnacked(maxUnacked int) {
 	if maxUnacked == 0 {
 		// default to max int
 		maxUnacked = math.MaxInt64
@@ -105,19 +134,10 @@ func (q *FairWeightedQueue) UpdateMaxUnacked(maxUnacked int) error {
 	q.maxUnacked = maxUnacked
 	q.effectiveMaxUnacked = effectiveMaxUnacked(maxUnacked)
 
-	// The limit applies to every group, so recompute every weight and the
-	// total. A replica restored from a snapshot computes its weights with the
-	// new limit, so a live one must too or the two would pick different groups
-	// for the same seed. Sample depends only on each key's weight, not on the
-	// order the keys are updated in.
 	q.deliverable = 0
-	for group, queue := range q.queues {
-		q.weights.Update(
-			group, CalculateWeight(q.maxUnacked, q.unackedByGroup[group], queue.Len()),
-		)
+	for group := range q.queues {
 		q.deliverable += q.groupDeliverable(group)
 	}
-	return nil
 }
 
 func (q *FairWeightedQueue) Enqueue(group string, item *Item) {

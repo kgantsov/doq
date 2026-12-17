@@ -339,7 +339,9 @@ func (q *Queue) CreateQueue(queueType, queueName string, settings entity.QueueSe
 	return q.Init(queueType, queueName, settings)
 }
 
-func (q *Queue) UpdateQueue(settings entity.QueueSettings) error {
+// UpdateQueue changes the queue's settings. recomputeWeights is false only when
+// replaying a Raft command from before RaftCommand.recomputeWeights existed.
+func (q *Queue) UpdateQueue(settings entity.QueueSettings, recomputeWeights bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -360,7 +362,9 @@ func (q *Queue) UpdateQueue(settings entity.QueueSettings) error {
 		return err
 	}
 
-	if err := q.queue.UpdateMaxUnacked(q.config.Settings.MaxUnacked); err != nil {
+	if weighted, ok := q.queue.(*memory.FairWeightedQueue); ok && !recomputeWeights {
+		weighted.UpdateMaxUnackedKeepWeights(settings.MaxUnacked)
+	} else if err := q.queue.UpdateMaxUnacked(settings.MaxUnacked); err != nil {
 		return err
 	}
 

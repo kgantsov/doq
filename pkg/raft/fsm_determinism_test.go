@@ -306,14 +306,17 @@ func (h *determinismHarness) randomOp() {
 		// limits above 18 hit the weighted strategy's weight truncation.
 		maxUnacked := uint32(h.rng.Intn(25))
 		h.apply(fmt.Sprintf("update queue max_unacked=%d", maxUnacked),
-			&pb.RaftCommand{Cmd: &pb.RaftCommand_UpdateQueue{UpdateQueue: &pb.UpdateQueueRequest{
-				Name: h.queue,
-				Settings: &pb.QueueSettings{
-					Strategy:   h.settings.Strategy,
-					MaxUnacked: maxUnacked,
-					AckTimeout: h.settings.AckTimeout,
-				},
-			}}})
+			&pb.RaftCommand{
+				Cmd: &pb.RaftCommand_UpdateQueue{UpdateQueue: &pb.UpdateQueueRequest{
+					Name: h.queue,
+					Settings: &pb.QueueSettings{
+						Strategy:   h.settings.Strategy,
+						MaxUnacked: maxUnacked,
+						AckTimeout: h.settings.AckTimeout,
+					},
+				}},
+				RecomputeWeights: true,
+			})
 	}
 }
 

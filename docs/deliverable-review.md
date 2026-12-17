@@ -231,14 +231,24 @@ beyond noise.
 ### Rollout
 
 The ack-deadline fix changes what an `UpdatePriority` Raft command does to an
-in-flight message, so replicas running old and new code would disagree on its
-ack deadline. Roll it out to the whole cluster before relying on it.
+in-flight message, so replicas running old and new code, or replaying old log
+entries, can disagree on its ack deadline. Their messages do not diverge: only
+the leader's ack sweep reads deadlines, and what it expires is replicated as an
+`AckTimeout` command, which applies without checking the deadline. A leader with
+a different deadline redelivers the message earlier or later. Roll it out to the
+whole cluster before relying on it.
 
 On a weighted queue, an `UpdateQueue` command that changes `max_unacked` now
 recomputes every group's weight at once, while old code waits until each group
-next changes. Replicas running old and new code would then pick different groups
-for the same `Dequeue` command, and their ready and unacked messages diverge. Do
-not change `max_unacked` on a weighted queue until every node runs the new code.
+next changes. `Dequeue` commands do not record the message they picked, so
+replaying an old `UpdateQueue` entry the new way would pick different messages
+than the first time: one acked on dequeue could come back, and one never
+delivered could be dropped. New commands therefore set
+`RaftCommand.recomputeWeights`, and entries without it replay the old way.
+
+Old code ignores that field, so in a half-upgraded cluster the replicas would
+still diverge. Do not change `max_unacked` on a weighted queue until every node
+runs the new code.
 
 ## Behavior changes
 

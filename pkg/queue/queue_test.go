@@ -62,6 +62,8 @@ func TestUpdateQueue(t *testing.T) {
 			MaxUnacked: 100,
 			AckTimeout: 7200,
 		},
+
+		true,
 	)
 	require.Error(t, errors.ErrInvalidQueueSettings, err)
 
@@ -71,6 +73,8 @@ func TestUpdateQueue(t *testing.T) {
 			MaxUnacked: 100,
 			AckTimeout: 7200,
 		},
+
+		true,
 	)
 	assert.Nil(t, err)
 
@@ -1003,7 +1007,7 @@ func TestQueueStatsDeliverable(t *testing.T) {
 				Strategy:   strategy,
 				MaxUnacked: 0,
 				AckTimeout: 3600,
-			}))
+			}, true))
 			assert.Equal(t, int64(4), pq.GetStats().Deliverable)
 		})
 	}
@@ -1040,7 +1044,7 @@ func TestQueuePrometheusDeliverable(t *testing.T) {
 	assert.Equal(t, float64(0), testutil.ToFloat64(deliverable))
 
 	settings.MaxUnacked = 0
-	require.NoError(t, pq.UpdateQueue(settings))
+	require.NoError(t, pq.UpdateQueue(settings, true))
 	assert.Equal(t, float64(2), testutil.ToFloat64(deliverable))
 
 	require.NoError(t, pq.DeleteQueue())

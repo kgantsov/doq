@@ -610,7 +610,10 @@ func (n *Node) UpdateQueue(queueName string, settings entity.QueueSettings) erro
 		return err
 	}
 
-	cmd := &pb.RaftCommand{Cmd: &pb.RaftCommand_UpdateQueue{UpdateQueue: req}}
+	cmd := &pb.RaftCommand{
+		Cmd:              &pb.RaftCommand_UpdateQueue{UpdateQueue: req},
+		RecomputeWeights: true,
+	}
 	data, err := proto.Marshal(cmd)
 	if err != nil {
 		return err
