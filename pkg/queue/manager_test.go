@@ -12,6 +12,7 @@ import (
 	"github.com/kgantsov/doq/pkg/storage"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewQueueManager(t *testing.T) {
@@ -187,4 +188,39 @@ func TestQueueManagerGetQueues(t *testing.T) {
 
 		assert.Contains(t, []string{"queue_1", "queue_2"}, q.Name)
 	}
+}
+
+// GetQueues reads each queue's stats without the manager's lock, so under -race
+// this checks that it is safe alongside a settings change.
+func TestQueueManagerGetQueuesDuringUpdate(t *testing.T) {
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	defer db.Close()
+
+	qm := NewQueueManager(storage.NewBadgerStore(db), &config.Config{Queue: config.QueueConfig{
+		AcknowledgementCheckInterval: 1,
+		QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+	}}, nil, nil)
+	settings := entity.QueueSettings{Strategy: "WEIGHTED", AckTimeout: 60}
+	q, err := qm.CreateQueue("fair", "jobs", settings)
+	require.NoError(t, err)
+	defer q.stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 200; i++ {
+			settings.MaxUnacked = i
+			assert.NoError(t, qm.UpdateQueue("jobs", settings))
+		}
+	}()
+	for running := true; running; {
+		select {
+		case <-done:
+			running = false
+		default:
+			assert.Len(t, qm.GetQueues(), 1)
+		}
+	}
+	assert.Equal(t, 200, qm.GetQueues()[0].Settings.MaxUnacked)
 }

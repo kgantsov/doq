@@ -1214,9 +1214,10 @@ type GetQueueResponse struct {
 	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
 	Settings      *QueueSettings         `protobuf:"bytes,3,opt,name=settings,proto3" json:"settings,omitempty"`
 	Stats         *Stats                 `protobuf:"bytes,4,opt,name=stats,proto3" json:"stats,omitempty"`
-	Ready         int64                  `protobuf:"varint,5,opt,name=ready,proto3" json:"ready,omitempty"`     // Number of messages ready to be dequeued
-	Unacked       int64                  `protobuf:"varint,6,opt,name=unacked,proto3" json:"unacked,omitempty"` // Number of messages that have been dequeued but not acknowledged
-	Total         int64                  `protobuf:"varint,7,opt,name=total,proto3" json:"total,omitempty"`     // Total number of messages in the queue
+	Ready         int64                  `protobuf:"varint,5,opt,name=ready,proto3" json:"ready,omitempty"`             // Number of messages ready to be dequeued
+	Unacked       int64                  `protobuf:"varint,6,opt,name=unacked,proto3" json:"unacked,omitempty"`         // Number of messages that have been dequeued but not acknowledged
+	Total         int64                  `protobuf:"varint,7,opt,name=total,proto3" json:"total,omitempty"`             // Total number of messages in the queue
+	Deliverable   int64                  `protobuf:"varint,8,opt,name=deliverable,proto3" json:"deliverable,omitempty"` // Number of ready messages a dequeue could hand out now
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1296,6 +1297,13 @@ func (x *GetQueueResponse) GetUnacked() int64 {
 func (x *GetQueueResponse) GetTotal() int64 {
 	if x != nil {
 		return x.Total
+	}
+	return 0
+}
+
+func (x *GetQueueResponse) GetDeliverable() int64 {
+	if x != nil {
+		return x.Deliverable
 	}
 	return 0
 }
@@ -2822,7 +2830,7 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"dequeueRPS\x18\x02 \x01(\x01R\n" +
 	"dequeueRPS\x12\x16\n" +
 	"\x06ackRPS\x18\x03 \x01(\x01R\x06ackRPS\x12\x18\n" +
-	"\anackRPS\x18\x04 \x01(\x01R\anackRPS\"\xd6\x01\n" +
+	"\anackRPS\x18\x04 \x01(\x01R\anackRPS\"\xf8\x01\n" +
 	"\x10GetQueueResponse\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x120\n" +
@@ -2830,7 +2838,8 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\x05stats\x18\x04 \x01(\v2\f.queue.StatsR\x05stats\x12\x14\n" +
 	"\x05ready\x18\x05 \x01(\x03R\x05ready\x12\x18\n" +
 	"\aunacked\x18\x06 \x01(\x03R\aunacked\x12\x14\n" +
-	"\x05total\x18\a \x01(\x03R\x05total\"&\n" +
+	"\x05total\x18\a \x01(\x03R\x05total\x12 \n" +
+	"\vdeliverable\x18\b \x01(\x03R\vdeliverable\"&\n" +
 	"\x10GetQueuesRequest\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\"D\n" +
 	"\x11GetQueuesResponse\x12/\n" +

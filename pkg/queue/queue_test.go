@@ -940,3 +940,75 @@ func TestQueueDeleteInFlightReleasesUnackedSlot(t *testing.T) {
 		})
 	}
 }
+
+func newDeliverableTestQueue(t *testing.T, queueType string, settings entity.QueueSettings) *Queue {
+	t.Helper()
+
+	db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+	require.NoError(t, err)
+	q := NewQueue(storage.NewBadgerStore(db), &config.Config{Queue: config.QueueConfig{
+		AcknowledgementCheckInterval: 1,
+		QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+	}}, nil)
+	require.NoError(t, q.CreateQueue(queueType, "jobs", settings))
+	t.Cleanup(func() {
+		q.stop()
+		require.NoError(t, db.Close())
+	})
+	return q
+}
+
+func TestQueueStatsDeliverable(t *testing.T) {
+	q := newDeliverableTestQueue(t, "fair", entity.QueueSettings{
+		Strategy: "WEIGHTED", MaxUnacked: 2, AckTimeout: 3600,
+	})
+	for id := uint64(1); id <= 5; id++ {
+		_, err := q.Enqueue(id, "g1", 10, "msg", nil)
+		require.NoError(t, err)
+	}
+	_, err := q.Dequeue(false, 0, time.Now())
+	require.NoError(t, err)
+
+	stats := q.GetStats()
+	assert.Equal(t, int64(4), stats.Ready)
+	assert.Equal(t, int64(1), stats.Deliverable)
+
+	require.NoError(t, q.UpdateQueue(entity.QueueSettings{Strategy: "WEIGHTED", AckTimeout: 3600}))
+	assert.Equal(t, int64(4), q.GetStats().Deliverable)
+}
+
+func TestQueueUpdatePriorityDelayedDeliverable(t *testing.T) {
+	q := newDeliverableTestQueue(t, "delayed", entity.QueueSettings{AckTimeout: 3600})
+	now := time.Now().Unix()
+
+	msg, err := q.Enqueue(1, "default", now+3600, "msg", nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), q.GetStats().Deliverable)
+
+	require.NoError(t, q.UpdatePriority(msg.ID, now-1))
+	assert.Equal(t, int64(1), q.GetStats().Deliverable)
+
+	require.NoError(t, q.UpdatePriority(msg.ID, now+3600))
+	assert.Equal(t, int64(0), q.GetStats().Deliverable)
+}
+
+// An unacked message's ack queue entry holds its ack deadline, which a priority
+// change must not touch; the new priority applies when it is redelivered.
+func TestQueueUpdatePriorityInFlightKeepsAckDeadline(t *testing.T) {
+	q := newDeliverableTestQueue(t, "fair", entity.QueueSettings{
+		Strategy: "ROUND_ROBIN", MaxUnacked: 2, AckTimeout: 3600,
+	})
+	_, err := q.Enqueue(1, "g1", 10, "msg", nil)
+	require.NoError(t, err)
+	msg, err := q.Dequeue(false, 0, time.Now())
+	require.NoError(t, err)
+
+	deadline := q.ackQueue.Get("default", msg.ID).Priority
+	require.NoError(t, q.UpdatePriority(msg.ID, 99))
+	assert.Equal(t, deadline, q.ackQueue.Get("default", msg.ID).Priority)
+
+	require.NoError(t, q.Nack(msg.ID, 0, nil))
+	item := q.queue.Get("g1", msg.ID)
+	require.NotNil(t, item)
+	assert.Equal(t, int64(99), item.Priority)
+}

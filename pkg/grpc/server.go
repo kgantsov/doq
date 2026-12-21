@@ -194,9 +194,10 @@ func (s *QueueServer) GetQueues(
 				AckRPS:     queue.Stats.AckRPS,
 				NackRPS:    queue.Stats.NackRPS,
 			},
-			Ready:   queue.Ready,
-			Unacked: queue.Unacked,
-			Total:   queue.Total,
+			Ready:       queue.Ready,
+			Deliverable: queue.Deliverable,
+			Unacked:     queue.Unacked,
+			Total:       queue.Total,
 		}
 	}
 
@@ -235,9 +236,10 @@ func (s *QueueServer) GetQueue(
 			AckRPS:     queue.Stats.AckRPS,
 			NackRPS:    queue.Stats.NackRPS,
 		},
-		Ready:   queue.Ready,
-		Unacked: queue.Unacked,
-		Total:   queue.Total,
+		Ready:       queue.Ready,
+		Deliverable: queue.Deliverable,
+		Unacked:     queue.Unacked,
+		Total:       queue.Total,
 	}, nil
 }
 
