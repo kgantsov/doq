@@ -312,30 +312,11 @@ func BenchmarkFairRoundRobinQueueDequeue(b *testing.B) {
 	}
 }
 
-// countReadyLeaves walks the tree and counts leaves that hold a deliverable
-// message under the unacked limit — an independent recomputation of the invariant
-// that fq.readyLeaves maintains incrementally.
-func countReadyLeaves(fq *FairRoundRobinQueue, node *GroupNode) int {
-	if len(node.children) == 0 {
-		if node.queue.Len() > 0 && fq.unackedByGroup[node.groupKey] < fq.maxUnacked {
-			return 1
-		}
-		return 0
-	}
-	total := 0
-	for _, child := range node.children {
-		total += countReadyLeaves(fq, child)
-	}
-	return total
-}
-
 // TestFairRoundRobinQueueReadyCounterInvariant hammers the queue with random
-// operations and, after each one, checks that the incrementally maintained
-// readyLeaves counter (which backs PeekReady) stays consistent with two
-// independent oracles: an exact leaf recount, and the tree-walking hasReadyNode.
-// Groups are always depth-3 full paths (no group is a prefix of another), so the
-// internal-node gating that would otherwise diverge is not exercised and the
-// oracles must match exactly.
+// operations and, after each one, checks that PeekReady, backed by the
+// incrementally maintained deliverable count, agrees with the tree-walking
+// hasReadyNode. Groups have depth 1 to 3, so some are prefixes of others and the
+// gating of internal nodes is exercised too.
 func TestFairRoundRobinQueueReadyCounterInvariant(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	fq := NewFairRoundRobinQueue(3)
@@ -348,7 +329,7 @@ func TestFairRoundRobinQueueReadyCounterInvariant(t *testing.T) {
 	var nextID uint64
 
 	group := func() string {
-		return fmt.Sprintf("c%d.g%d.u%d", rng.Intn(3), rng.Intn(3), rng.Intn(3))
+		return randomGroup(rng)
 	}
 
 	for step := 0; step < 20000; step++ {
@@ -378,10 +359,6 @@ func TestFairRoundRobinQueueReadyCounterInvariant(t *testing.T) {
 			fq.UpdateMaxUnacked(1 + rng.Intn(4))
 		}
 
-		expected := countReadyLeaves(fq, fq.root)
-		assert.Equal(t, expected, fq.readyLeaves, "readyLeaves drifted at step %d", step)
-		assert.GreaterOrEqual(t, fq.readyLeaves, 0, "readyLeaves went negative at step %d", step)
-
 		ready, _ := fq.PeekReady()
 		assert.Equal(t, fq.hasReadyNode(fq.root), ready, "PeekReady disagrees with walk at step %d", step)
 	}
@@ -389,7 +366,7 @@ func TestFairRoundRobinQueueReadyCounterInvariant(t *testing.T) {
 
 // BenchmarkFairRoundRobinQueuePeekReady measures the readiness check over a wide,
 // deep group tree with nothing ready (all groups at the unacked limit). This was
-// the worst case for the old tree walk; with the readyLeaves counter it is now a
+// the worst case for the old tree walk; with the deliverable count it is now a
 // single comparison independent of tree size.
 func BenchmarkFairRoundRobinQueuePeekReady(b *testing.B) {
 	fq := NewFairRoundRobinQueue(1)

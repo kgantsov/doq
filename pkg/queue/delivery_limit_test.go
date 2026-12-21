@@ -357,7 +357,7 @@ func TestQueueDeliveryLimitLoweredOnLiveQueue(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(3), stored.DeliveryCount)
 
-	require.NoError(t, pq.UpdateQueue(entity.QueueSettings{AckTimeout: 60, DeliveryLimit: 2}))
+	require.NoError(t, pq.UpdateQueue(entity.QueueSettings{AckTimeout: 60, DeliveryLimit: 2}, true))
 
 	// Already over the new limit, so the next failure drops it.
 	_, err = pq.Dequeue(false, 0, time.Now())

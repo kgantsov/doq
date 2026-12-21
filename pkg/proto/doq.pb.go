@@ -1209,14 +1209,19 @@ func (x *Stats) GetNackRPS() float64 {
 }
 
 type GetQueueResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Type          string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
-	Settings      *QueueSettings         `protobuf:"bytes,3,opt,name=settings,proto3" json:"settings,omitempty"`
-	Stats         *Stats                 `protobuf:"bytes,4,opt,name=stats,proto3" json:"stats,omitempty"`
-	Ready         int64                  `protobuf:"varint,5,opt,name=ready,proto3" json:"ready,omitempty"`     // Number of messages ready to be dequeued
-	Unacked       int64                  `protobuf:"varint,6,opt,name=unacked,proto3" json:"unacked,omitempty"` // Number of messages that have been dequeued but not acknowledged
-	Total         int64                  `protobuf:"varint,7,opt,name=total,proto3" json:"total,omitempty"`     // Total number of messages in the queue
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Name     string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Type     string                 `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	Settings *QueueSettings         `protobuf:"bytes,3,opt,name=settings,proto3" json:"settings,omitempty"`
+	Stats    *Stats                 `protobuf:"bytes,4,opt,name=stats,proto3" json:"stats,omitempty"`
+	Ready    int64                  `protobuf:"varint,5,opt,name=ready,proto3" json:"ready,omitempty"`     // Number of messages ready to be dequeued
+	Unacked  int64                  `protobuf:"varint,6,opt,name=unacked,proto3" json:"unacked,omitempty"` // Number of messages that have been dequeued but not acknowledged
+	Total    int64                  `protobuf:"varint,7,opt,name=total,proto3" json:"total,omitempty"`     // Total number of messages in the queue
+	// Number of ready messages a dequeue can hand out now. Fair queues leave out
+	// messages held back by their group's unacked limit, delayed queues those
+	// scheduled for later
+	Deliverable   int64 `protobuf:"varint,8,opt,name=deliverable,proto3" json:"deliverable,omitempty"`
+	Groups        int64 `protobuf:"varint,9,opt,name=groups,proto3" json:"groups,omitempty"` // Number of groups with queued or unacked messages
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1296,6 +1301,20 @@ func (x *GetQueueResponse) GetUnacked() int64 {
 func (x *GetQueueResponse) GetTotal() int64 {
 	if x != nil {
 		return x.Total
+	}
+	return 0
+}
+
+func (x *GetQueueResponse) GetDeliverable() int64 {
+	if x != nil {
+		return x.Deliverable
+	}
+	return 0
+}
+
+func (x *GetQueueResponse) GetGroups() int64 {
+	if x != nil {
+		return x.Groups
 	}
 	return 0
 }
@@ -2465,9 +2484,14 @@ type RaftCommand struct {
 	//	*RaftCommand_LeaderConfigChange
 	//	*RaftCommand_Touch
 	//	*RaftCommand_AckTimeout
-	Cmd           isRaftCommand_Cmd `protobuf_oneof:"cmd"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Cmd isRaftCommand_Cmd `protobuf_oneof:"cmd"`
+	// Set on every new updateQueue command: a limit change recomputes every
+	// group's weight on a weighted queue. Log entries from before this field
+	// lack it and must replay as they were first applied, with the weights left
+	// alone, or the dequeues after them would pick different messages.
+	RecomputeWeights bool `protobuf:"varint,16,opt,name=recomputeWeights,proto3" json:"recomputeWeights,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RaftCommand) Reset() {
@@ -2640,6 +2664,13 @@ func (x *RaftCommand) GetAckTimeout() *AckTimeoutRequest {
 		}
 	}
 	return nil
+}
+
+func (x *RaftCommand) GetRecomputeWeights() bool {
+	if x != nil {
+		return x.RecomputeWeights
+	}
+	return false
 }
 
 type isRaftCommand_Cmd interface {
@@ -2822,7 +2853,7 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"dequeueRPS\x18\x02 \x01(\x01R\n" +
 	"dequeueRPS\x12\x16\n" +
 	"\x06ackRPS\x18\x03 \x01(\x01R\x06ackRPS\x12\x18\n" +
-	"\anackRPS\x18\x04 \x01(\x01R\anackRPS\"\xd6\x01\n" +
+	"\anackRPS\x18\x04 \x01(\x01R\anackRPS\"\x90\x02\n" +
 	"\x10GetQueueResponse\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
 	"\x04type\x18\x02 \x01(\tR\x04type\x120\n" +
@@ -2830,7 +2861,9 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\x05stats\x18\x04 \x01(\v2\f.queue.StatsR\x05stats\x12\x14\n" +
 	"\x05ready\x18\x05 \x01(\x03R\x05ready\x12\x18\n" +
 	"\aunacked\x18\x06 \x01(\x03R\aunacked\x12\x14\n" +
-	"\x05total\x18\a \x01(\x03R\x05total\"&\n" +
+	"\x05total\x18\a \x01(\x03R\x05total\x12 \n" +
+	"\vdeliverable\x18\b \x01(\x03R\vdeliverable\x12\x16\n" +
+	"\x06groups\x18\t \x01(\x03R\x06groups\"&\n" +
 	"\x10GetQueuesRequest\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\tR\x04type\"D\n" +
 	"\x11GetQueuesResponse\x12/\n" +
@@ -2923,7 +2956,7 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\"A\n" +
 	"\x11AckTimeoutRequest\x12\x1c\n" +
 	"\tqueueName\x18\x01 \x01(\tR\tqueueName\x12\x0e\n" +
-	"\x02id\x18\x02 \x01(\x04R\x02id\"\xcc\x06\n" +
+	"\x02id\x18\x02 \x01(\x04R\x02id\"\xf8\x06\n" +
 	"\vRaftCommand\x12=\n" +
 	"\vcreateQueue\x18\x01 \x01(\v2\x19.queue.CreateQueueRequestH\x00R\vcreateQueue\x12=\n" +
 	"\vupdateQueue\x18\x02 \x01(\v2\x19.queue.UpdateQueueRequestH\x00R\vupdateQueue\x12=\n" +
@@ -2942,7 +2975,8 @@ const file_pkg_proto_doq_proto_rawDesc = "" +
 	"\x05touch\x18\x0e \x01(\v2\x13.queue.TouchRequestH\x00R\x05touch\x12:\n" +
 	"\n" +
 	"ackTimeout\x18\x0f \x01(\v2\x18.queue.AckTimeoutRequestH\x00R\n" +
-	"ackTimeoutB\x05\n" +
+	"ackTimeout\x12*\n" +
+	"\x10recomputeWeights\x18\x10 \x01(\bR\x10recomputeWeightsB\x05\n" +
 	"\x03cmd2\xe9\a\n" +
 	"\x03DOQ\x12D\n" +
 	"\vGenerateIDs\x12\x19.queue.GenerateIDsRequest\x1a\x1a.queue.GenerateIDsResponse\x12D\n" +

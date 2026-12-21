@@ -197,6 +197,9 @@ func (s *QueueServer) GetQueues(
 			Ready:   queue.Ready,
 			Unacked: queue.Unacked,
 			Total:   queue.Total,
+
+			Deliverable: queue.Deliverable,
+			Groups:      queue.Groups,
 		}
 	}
 
@@ -238,6 +241,9 @@ func (s *QueueServer) GetQueue(
 		Ready:   queue.Ready,
 		Unacked: queue.Unacked,
 		Total:   queue.Total,
+
+		Deliverable: queue.Deliverable,
+		Groups:      queue.Groups,
 	}, nil
 }
 

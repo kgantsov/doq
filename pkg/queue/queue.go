@@ -27,6 +27,12 @@ type QueueInfo struct {
 	Ready    int64
 	Unacked  int64
 	Total    int64
+	// Deliverable is the part of Ready that a dequeue can hand out now: fair
+	// queues leave out messages held back by their group's unacked limit,
+	// delayed queues those scheduled for later.
+	Deliverable int64
+	// Groups is the number of groups with queued or unacked messages.
+	Groups int64
 }
 
 // AckTimeoutHandler handles an expired ack deadline for message id in queue
@@ -95,6 +101,8 @@ func (q *Queue) Init(queueType, queueName string, settings entity.QueueSettings)
 	case "DELAYED":
 		log.Info().Msg("Using delayed queue")
 		queue = memory.NewDelayedQueue(true)
+	default:
+		return errors.ErrInvalidQueueType
 	}
 
 	q.config = &entity.QueueConfig{
@@ -112,14 +120,23 @@ func (q *Queue) Init(queueType, queueName string, settings entity.QueueSettings)
 }
 
 func (q *Queue) GetStats() *QueueInfo {
+	// Each count takes its own lock, so a concurrent operation can land between
+	// them. Read Ready once so Total adds up, and cap Deliverable at it so the
+	// held-back count (Ready - Deliverable) never goes negative.
+	ready := int64(q.queue.Len())
+	unacked := int64(q.ackQueue.Len())
+
 	return &QueueInfo{
 		Name:     q.config.Name,
 		Type:     q.config.Type,
 		Settings: q.config.Settings,
 		Stats:    q.stats.GetRPS(),
-		Ready:    int64(q.queue.Len()),
-		Unacked:  int64(q.ackQueue.Len()),
-		Total:    int64(q.queue.Len() + q.ackQueue.Len()),
+		Ready:    ready,
+		Unacked:  unacked,
+		Total:    ready + unacked,
+
+		Deliverable: min(int64(q.queue.Deliverable()), ready),
+		Groups:      int64(q.queue.Groups()),
 	}
 }
 
@@ -137,6 +154,12 @@ func (q *Queue) updatePrometheusQueueSizes() {
 		q.PrometheusMetrics.ReadyMessages.With(
 			prometheus.Labels{"queue_name": q.config.Name},
 		).Set(readyMessages)
+		q.PrometheusMetrics.DeliverableMessages.With(
+			prometheus.Labels{"queue_name": q.config.Name},
+		).Set(min(float64(q.queue.Deliverable()), readyMessages))
+		q.PrometheusMetrics.Groups.With(
+			prometheus.Labels{"queue_name": q.config.Name},
+		).Set(float64(q.queue.Groups()))
 	}
 }
 
@@ -149,10 +172,27 @@ func (q *Queue) monitorAckQueue() {
 		select {
 		case <-ticker.C:
 			q.expireAcks()
+			q.refreshPrometheusQueueSizes()
 		case <-q.ackQueueMonitoringChan:
 			return
 		}
 	}
+}
+
+// refreshPrometheusQueueSizes refreshes the gauges on the monitor's tick, since
+// delayed messages become deliverable as time passes, with no operation to
+// refresh them. It holds q.mu and skips a stopped queue, so it cannot export
+// the series again after DeleteQueue or shutdown removed them.
+func (q *Queue) refreshPrometheusQueueSizes() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	select {
+	case <-q.ackQueueMonitoringChan:
+		return
+	default:
+	}
+	q.updatePrometheusQueueSizes()
 }
 
 // expireAcks hands every message whose ack deadline has passed to the ack
@@ -260,6 +300,13 @@ func (q *Queue) CreateQueue(queueType, queueName string, settings entity.QueueSe
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	// Init rejects these too, but only after the queue has been stored.
+	switch strings.ToUpper(queueType) {
+	case "FAIR", "DELAYED":
+	default:
+		return errors.ErrInvalidQueueType
+	}
+
 	if queueType == "delayed" {
 		if settings.Strategy == "WEIGHTED" || settings.Strategy == "ROUND_ROBIN" {
 			return errors.ErrInvalidStrategy
@@ -292,7 +339,9 @@ func (q *Queue) CreateQueue(queueType, queueName string, settings entity.QueueSe
 	return q.Init(queueType, queueName, settings)
 }
 
-func (q *Queue) UpdateQueue(settings entity.QueueSettings) error {
+// UpdateQueue changes the queue's settings. recomputeWeights is false only when
+// replaying a Raft command from before RaftCommand.recomputeWeights existed.
+func (q *Queue) UpdateQueue(settings entity.QueueSettings, recomputeWeights bool) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -313,7 +362,16 @@ func (q *Queue) UpdateQueue(settings entity.QueueSettings) error {
 		return err
 	}
 
-	return q.queue.UpdateMaxUnacked(q.config.Settings.MaxUnacked)
+	if weighted, ok := q.queue.(*memory.FairWeightedQueue); ok && !recomputeWeights {
+		weighted.UpdateMaxUnackedKeepWeights(settings.MaxUnacked)
+	} else if err := q.queue.UpdateMaxUnacked(settings.MaxUnacked); err != nil {
+		return err
+	}
+
+	// The limit changes how many messages are deliverable.
+	q.updatePrometheusQueueSizes()
+
+	return nil
 }
 
 func (q *Queue) DeleteQueue() error {
@@ -330,10 +388,27 @@ func (q *Queue) DeleteQueue() error {
 	}
 
 	q.stop()
-
-	q.updatePrometheusQueueSizes()
+	q.deletePrometheusMetrics()
 
 	return nil
+}
+
+// shutdown stops the queue and removes its series without deleting its data,
+// for a manager that drops every queue before restoring a snapshot.
+func (q *Queue) shutdown() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.stop()
+	q.deletePrometheusMetrics()
+}
+
+// deletePrometheusMetrics stops exporting the queue's series, so a queue that
+// is gone does not keep reporting its last values.
+func (q *Queue) deletePrometheusMetrics() {
+	if q.cfg.Prometheus.Enabled {
+		q.PrometheusMetrics.DeleteQueue(q.config.Name)
+	}
 }
 
 // stop shuts down the queue's background work and wakes any consumer blocked
@@ -508,6 +583,8 @@ func (q *Queue) Delete(id uint64) error {
 		q.queue.UpdateWeights(group, id)
 	}
 
+	q.updatePrometheusQueueSizes()
+
 	return nil
 }
 
@@ -532,10 +609,15 @@ func (q *Queue) UpdatePriority(id uint64, newPriority int64) error {
 		return err
 	}
 
-	queueItem.UpdatePriority(newPriority)
-
-	// Update in-memory heap
+	// Leave queueItem alone: the ready queue updates its own item, and needs the
+	// old priority to do so (the delayed queue moves the message between due
+	// counts). An in-flight message's item is in the ack queue, where Priority is
+	// its ack deadline; it takes the new priority from storage when it is
+	// redelivered.
 	q.queue.UpdatePriority(group, id, newPriority)
+
+	q.updatePrometheusQueueSizes()
+
 	return nil
 }
 

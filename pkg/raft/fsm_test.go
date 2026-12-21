@@ -425,6 +425,81 @@ func TestFSMReplayAfterAckTimeout(t *testing.T) {
 	assertEmpty(t, fsm)
 }
 
+// TestFSMReplaysOldLimitChange raises max_unacked while group "a" is at the
+// limit. An UpdateQueue command from before RaftCommand.recomputeWeights left
+// a's weight at 0, so the dequeues after it all picked "b", and replaying that
+// log must pick the same messages. A new command makes "a" eligible at once.
+func TestFSMReplaysOldLimitChange(t *testing.T) {
+	cfg := &config.Config{
+		Queue: config.QueueConfig{
+			AcknowledgementCheckInterval: 1,
+			QueueStats:                   config.QueueStatsConfig{WindowSide: 10},
+		},
+	}
+
+	const queueName = "weighted"
+	const fromB = 20
+	settings := func(maxUnacked uint32) *pb.QueueSettings {
+		return &pb.QueueSettings{
+			Strategy: pb.QueueSettings_WEIGHTED, MaxUnacked: maxUnacked, AckTimeout: 60,
+		}
+	}
+
+	for _, recomputeWeights := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recompute_weights=%t", recomputeWeights), func(t *testing.T) {
+			db, err := badger.Open(badger.DefaultOptions("").WithInMemory(true))
+			require.NoError(t, err)
+			defer db.Close()
+
+			fsm := newTestFSM(db, cfg)
+			index := uint64(0)
+			apply := func(cmd *pb.RaftCommand) *FSMResponse {
+				index++
+				resp := fsm.Apply(raftLog(t, index, cmd)).(*FSMResponse)
+				require.NoError(t, resp.error, "log index %d", index)
+				return resp
+			}
+			enqueue := func(id uint64, group string) {
+				apply(&pb.RaftCommand{Cmd: &pb.RaftCommand_Enqueue{Enqueue: &pb.EnqueueRequest{
+					QueueName: queueName, Id: id, Group: group, Priority: 10,
+				}}})
+			}
+			dequeue := func(ack bool) string {
+				return apply(&pb.RaftCommand{Cmd: &pb.RaftCommand_Dequeue{Dequeue: &pb.DequeueRequest{
+					QueueName: queueName, Ack: ack,
+				}}}).Group
+			}
+
+			apply(&pb.RaftCommand{Cmd: &pb.RaftCommand_CreateQueue{CreateQueue: &pb.CreateQueueRequest{
+				Type: "fair", Name: queueName, Settings: settings(1),
+			}}})
+			enqueue(1, "a")
+			enqueue(2, "a")
+			require.Equal(t, "a", dequeue(false))
+			for i := uint64(0); i < fromB; i++ {
+				enqueue(100+i, "b")
+			}
+
+			apply(&pb.RaftCommand{
+				Cmd: &pb.RaftCommand_UpdateQueue{UpdateQueue: &pb.UpdateQueueRequest{
+					Name: queueName, Settings: settings(10),
+				}},
+				RecomputeWeights: recomputeWeights,
+			})
+
+			picks := map[string]int{}
+			for i := 0; i < fromB; i++ {
+				picks[dequeue(true)]++
+			}
+			if recomputeWeights {
+				assert.Equal(t, 1, picks["a"])
+			} else {
+				assert.Equal(t, fromB, picks["b"])
+			}
+		})
+	}
+}
+
 // TestFSMWeightedQueueIsDeterministic applies the same log to two independent
 // FSMs, as happens on a leader and a follower, or on the original run and a
 // replay after restart. Weighted fair queues sample a group at random on every

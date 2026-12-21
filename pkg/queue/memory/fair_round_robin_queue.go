@@ -21,10 +21,15 @@ type GroupNode struct {
 	// computed once at insert time so readiness/dequeue checks don't rebuild
 	// (and allocate) it on every visit. The root's groupKey is "".
 	groupKey string
-	// ready caches whether this leaf currently contributes to readyLeaves, so a
-	// mutation can adjust the aggregate counter by a delta instead of recounting.
-	// Only ever true for leaf nodes (see refreshLeafReady).
-	ready bool
+	// deliverable caches how many messages a run of dequeues without acks can
+	// hand out from this node's subtree, and blocked whether that leaves some of
+	// them behind. childDeliverable and blockedChildren aggregate the same over
+	// the node's children, so refreshNode recomputes a node in O(1) and a
+	// mutation only updates the path from its node to the root.
+	deliverable      int
+	blocked          bool
+	childDeliverable int
+	blockedChildren  int
 }
 
 func NewGroupNode(name string, parent *GroupNode) *GroupNode {
@@ -46,11 +51,13 @@ type FairRoundRobinQueue struct {
 	unackedByGroup map[string]int
 	totalMessages  uint64
 	groupKeyToLeaf map[string]*GroupNode
-	// readyLeaves counts leaves that currently hold a deliverable message (queue
-	// non-empty and group under the unacked limit). PeekReady reads it in O(1)
-	// instead of walking the whole tree. It is maintained incrementally by
-	// refreshLeafReady at every mutation point.
-	readyLeaves int
+	// deliverable is the root's deliverable count: how many messages Dequeue
+	// hands out before any ack. PeekReady and Deliverable read it in O(1). It is
+	// maintained by refreshPath at every mutation point.
+	deliverable int
+	// activeGroups counts the groups that hold queued or unacked messages,
+	// maintained by trackActive around every mutation of a group.
+	activeGroups int
 }
 
 // NewFairRoundRobinQueue creates a new FairQueue
@@ -75,12 +82,15 @@ func (fq *FairRoundRobinQueue) UpdateMaxUnacked(maxUnacked int) error {
 	}
 	fq.maxUnacked = maxUnacked
 
-	// The limit gates every leaf's readiness, so recompute the counter. Only
-	// non-empty leaves can be ready, and those are exactly the entries in
-	// groupKeyToLeaf (emptied leaves are removed from the tree).
-	for _, leaf := range fq.groupKeyToLeaf {
-		fq.refreshLeafReady(leaf)
+	// The limit gates every node, so recompute them all, children first.
+	var walk func(node *GroupNode)
+	walk = func(node *GroupNode) {
+		for _, child := range node.children {
+			walk(child)
+		}
+		fq.refreshNode(node)
 	}
+	walk(fq.root)
 	return nil
 }
 
@@ -100,6 +110,9 @@ func (fq *FairRoundRobinQueue) Enqueue(group string, item *Item) {
 	defer fq.mu.Unlock()
 
 	group = groupKey(group)
+
+	wasActive := fq.groupActive(group)
+	defer fq.trackActive(group, wasActive)
 
 	groups := strings.Split(group, ".")
 
@@ -124,10 +137,6 @@ func (fq *FairRoundRobinQueue) Enqueue(group string, item *Item) {
 			node := NewLinkedListNode(groupName, nil)
 			node.queue = nil // This is not a leaf node initially
 			current.childrenList.Append(node)
-
-			// current just gained a child and is no longer a leaf, so it must
-			// not count towards readyLeaves.
-			fq.refreshLeafReady(current)
 		}
 		current = current.children[groupName]
 	}
@@ -145,8 +154,9 @@ func (fq *FairRoundRobinQueue) Enqueue(group string, item *Item) {
 	fq.groupKeyToLeaf[group] = current
 	fq.totalMessages++
 
-	// The destination leaf's queue just became non-empty.
-	fq.refreshLeafReady(current)
+	// The destination node's queue just grew, and any node created on the way
+	// gained a child; both are on the path to the root.
+	fq.refreshPath(current)
 }
 
 // dequeueFromNode recursively dequeues from a node using round-robin
@@ -214,44 +224,105 @@ func (fq *FairRoundRobinQueue) getGroupKeyForNode(node *GroupNode) string {
 	return node.groupKey
 }
 
-// refreshLeafReady recomputes whether node is a ready leaf and keeps readyLeaves
-// in sync via the node's cached ready flag. A node counts as ready only when it
-// is a leaf (no children), holds at least one message, and its group is under the
-// unacked limit — the same leaf-level gating dequeueFromNode applies. Call it after
-// any change to the node's queue length, its group's unacked count, or its
-// children. Must be called under the write lock.
+// refreshNode recomputes node's deliverable count and blocked flag from its own
+// queue and its children's cached values, and passes the change on to its
+// parent's aggregates (or to the queue's total for the root). It mirrors
+// dequeueFromNode:
 //
-// The per-node unacked gating that dequeueFromNode also applies to *internal*
-// nodes is deliberately not modelled here: an internal node only carries an
-// unacked count in the degenerate case where the same group is used both as a
-// full path and as a prefix of another (which strands messages regardless). In
-// that case this counter may report ready when a walk would not — a harmless
-// false positive (an extra no-op Dequeue), never a false negative, so no
-// deliverable message is ever missed.
-func (fq *FairRoundRobinQueue) refreshLeafReady(node *GroupNode) {
-	ready := len(node.children) == 0 &&
-		node.queue.Len() > 0 &&
-		fq.unackedByGroup[node.groupKey] < fq.maxUnacked
+//   - A node other than the root is only entered while its group is under the
+//     unacked limit. Dequeues from its subtree raise its descendants' counts,
+//     not its own, so an entered node can hand out what its children can.
+//   - A node's own messages (group "a" when "a.b" also has messages) are only
+//     reached once its children are pruned, which needs every child to drain
+//     completely; it can then hand them out up to the room left in its group.
+//
+// Call it after any change to the node's queue, its group's unacked count, or
+// its children's values. Must be called under the write lock.
+func (fq *FairRoundRobinQueue) refreshNode(node *GroupNode) {
+	deliverable := 0
+	unacked := fq.unackedByGroup[node.groupKey]
+	if node.parent == nil || unacked < fq.maxUnacked {
+		deliverable = node.childDeliverable
+		if node.blockedChildren == 0 {
+			deliverable += min(node.queue.Len(), max(0, fq.maxUnacked-unacked))
+		}
+	}
+	blocked := uint64(deliverable) < node.messageCount
 
-	if ready == node.ready {
+	if node.parent == nil {
+		fq.deliverable = deliverable
+	} else {
+		node.parent.childDeliverable += deliverable - node.deliverable
+		if blocked != node.blocked {
+			if blocked {
+				node.parent.blockedChildren++
+			} else {
+				node.parent.blockedChildren--
+			}
+		}
+	}
+	node.deliverable = deliverable
+	node.blocked = blocked
+}
+
+// refreshPath recomputes node and every ancestor up to the root. A mutation
+// changes the message counts along that whole path, so it cannot stop early.
+// Must be called under the write lock.
+func (fq *FairRoundRobinQueue) refreshPath(node *GroupNode) {
+	for ; node != nil; node = node.parent {
+		fq.refreshNode(node)
+	}
+}
+
+// refreshGroup recomputes the node of group, if the tree has one, after its
+// unacked count changed. The node may be a prefix of another group's path
+// without holding messages of its own, so it is looked up by path rather than
+// in groupKeyToLeaf. Must be called under the write lock.
+func (fq *FairRoundRobinQueue) refreshGroup(group string) {
+	node := fq.root
+	for rest, more := group, true; more; {
+		var name string
+		name, rest, more = strings.Cut(rest, ".")
+		if node = node.children[name]; node == nil {
+			return
+		}
+	}
+	fq.refreshPath(node)
+}
+
+// groupActive reports whether group holds queued or unacked messages. A group's
+// node can outlive its own messages while a subgroup (group "a" for "a.b") still
+// has some, and removeEmptyChild later prunes it without tracking group, so
+// check the node's own queue rather than whether the node exists.
+func (fq *FairRoundRobinQueue) groupActive(group string) bool {
+	node, ok := fq.groupKeyToLeaf[group]
+	return (ok && node.queue.Len() > 0) || fq.unackedByGroup[group] > 0
+}
+
+// trackActive keeps activeGroups in sync after a mutation of group, which was
+// active before it iff wasActive. Must be called under the write lock.
+func (fq *FairRoundRobinQueue) trackActive(group string, wasActive bool) {
+	active := fq.groupActive(group)
+	if active == wasActive {
 		return
 	}
-	node.ready = ready
-	if ready {
-		fq.readyLeaves++
+	if active {
+		fq.activeGroups++
 	} else {
-		fq.readyLeaves--
+		fq.activeGroups--
 	}
 }
 
 func (fq *FairRoundRobinQueue) removeEmptyChild(parent *GroupNode, childName string) {
 	child := parent.children[childName]
 
-	// Drop the child's readiness contribution before it leaves the tree.
-	if child.ready {
-		child.ready = false
-		fq.readyLeaves--
+	// Drop the child's contributions to its parent before it leaves the tree.
+	parent.childDeliverable -= child.deliverable
+	if child.blocked {
+		parent.blockedChildren--
 	}
+	child.deliverable = 0
+	child.blocked = false
 
 	// Remove from linked list
 	current := parent.childrenList.head
@@ -280,8 +351,8 @@ func (fq *FairRoundRobinQueue) removeEmptyChild(parent *GroupNode, childName str
 		fq.removeEmptyChild(parent.parent, parent.name)
 	} else {
 		// parent kept (root, or still holds messages); if it just lost its last
-		// child it is a leaf again and may itself be ready.
-		fq.refreshLeafReady(parent)
+		// child its own messages are reachable again.
+		fq.refreshPath(parent)
 	}
 }
 
@@ -294,9 +365,11 @@ func (fq *FairRoundRobinQueue) Dequeue(ack bool, seed uint64, now time.Time) *It
 	if item == nil {
 		return nil
 	}
+	// The group held the message just popped, so it was active.
+	defer fq.trackActive(item.Group, true)
 
-	// Account for the new unacked slot first so the readiness refresh below sees
-	// the up-to-date count (a group that just hit its limit is no longer ready).
+	// Account for the new unacked slot first so the refresh below sees the
+	// up-to-date count (a group that just hit its limit is no longer ready).
 	if !ack {
 		fq.unackedByGroup[item.Group]++
 	}
@@ -310,10 +383,10 @@ func (fq *FairRoundRobinQueue) Dequeue(ack bool, seed uint64, now time.Time) *It
 		}
 
 		if leaf.messageCount == 0 {
-			// Emptied leaf leaves the tree; removeEmptyChild drops its readiness.
+			// Emptied leaf leaves the tree; removeEmptyChild drops its counts.
 			fq.removeEmptyChild(leaf.parent, leaf.name)
 		} else {
-			fq.refreshLeafReady(leaf)
+			fq.refreshPath(leaf)
 		}
 	}
 
@@ -324,7 +397,7 @@ func (fq *FairRoundRobinQueue) Dequeue(ack bool, seed uint64, now time.Time) *It
 // hasReadyNode reports whether any leaf reachable from node holds a message
 // whose group is under the unacked limit. It mirrors the gating in
 // dequeueFromNode but visits every child (order-independent) and mutates no
-// round-robin state. PeekReady no longer uses it (readyLeaves answers in O(1));
+// round-robin state. PeekReady no longer uses it (deliverable answers in O(1));
 // it is retained as an independent oracle for tests.
 func (fq *FairRoundRobinQueue) hasReadyNode(node *GroupNode) bool {
 	if len(node.children) == 0 {
@@ -342,13 +415,13 @@ func (fq *FairRoundRobinQueue) hasReadyNode(node *GroupNode) bool {
 
 // PeekReady reports whether Dequeue would currently return a message. Readiness
 // is event-based (an ack frees an unacked slot), so nextReadyIn is always 0.
-// Backed by the incrementally maintained readyLeaves counter, so it is O(1)
+// Backed by the incrementally maintained deliverable count, so it is O(1)
 // regardless of how many groups the tree holds.
 func (fq *FairRoundRobinQueue) PeekReady() (bool, time.Duration) {
 	fq.mu.RLock()
 	defer fq.mu.RUnlock()
 
-	return fq.readyLeaves > 0, 0
+	return fq.deliverable > 0, 0
 }
 
 func (fq *FairRoundRobinQueue) Get(group string, id uint64) *Item {
@@ -368,6 +441,7 @@ func (fq *FairRoundRobinQueue) Delete(group string, id uint64) *Item {
 	defer fq.mu.Unlock()
 
 	group = groupKey(group)
+	defer fq.trackActive(group, fq.groupActive(group))
 
 	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
 		item := leaf.queue.Delete(id)
@@ -382,7 +456,7 @@ func (fq *FairRoundRobinQueue) Delete(group string, id uint64) *Item {
 			if leaf.messageCount == 0 {
 				fq.removeEmptyChild(leaf.parent, leaf.name)
 			} else {
-				fq.refreshLeafReady(leaf)
+				fq.refreshPath(leaf)
 			}
 
 			fq.totalMessages--
@@ -409,6 +483,18 @@ func (fq *FairRoundRobinQueue) Len() uint64 {
 	return fq.totalMessages
 }
 
+func (fq *FairRoundRobinQueue) Deliverable() uint64 {
+	fq.mu.RLock()
+	defer fq.mu.RUnlock()
+	return uint64(fq.deliverable)
+}
+
+func (fq *FairRoundRobinQueue) Groups() uint64 {
+	fq.mu.RLock()
+	defer fq.mu.RUnlock()
+	return uint64(fq.activeGroups)
+}
+
 func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
@@ -419,6 +505,7 @@ func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	if !ok {
 		return nil
 	}
+	defer fq.trackActive(group, fq.groupActive(group))
 
 	count--
 	if count <= 0 {
@@ -427,10 +514,8 @@ func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 		fq.unackedByGroup[group] = count
 	}
 
-	// Freeing an unacked slot can make a previously blocked leaf ready again.
-	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
-		fq.refreshLeafReady(leaf)
-	}
+	// Freeing an unacked slot can make a previously blocked node ready again.
+	fq.refreshGroup(group)
 	return nil
 }
 
@@ -439,13 +524,12 @@ func (fq *FairRoundRobinQueue) MarkUnacked(group string) {
 	defer fq.mu.Unlock()
 
 	group = groupKey(group)
+	defer fq.trackActive(group, fq.groupActive(group))
 
 	fq.unackedByGroup[group]++
 
 	// A group that just hit its unacked limit is no longer ready.
-	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
-		fq.refreshLeafReady(leaf)
-	}
+	fq.refreshGroup(group)
 }
 
 // SchedulingNode is the scheduling state of one internal node of the group tree:
