@@ -94,14 +94,22 @@ func (fq *FairRoundRobinQueue) UpdateMaxUnacked(maxUnacked int) error {
 	return nil
 }
 
+// groupKey maps a message's group to its key in the tree. A message enqueued
+// without a group is stored with an empty one but lives under "default", so
+// every lookup by the stored group has to go through here.
+func groupKey(group string) string {
+	if group == "" {
+		return "default"
+	}
+	return group
+}
+
 // Enqueue adds a message to the queue
 func (fq *FairRoundRobinQueue) Enqueue(group string, item *Item) {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
-	if group == "" {
-		group = "default"
-	}
+	group = groupKey(group)
 
 	wasActive := fq.groupActive(group)
 	defer fq.trackActive(group, wasActive)
@@ -420,6 +428,8 @@ func (fq *FairRoundRobinQueue) Get(group string, id uint64) *Item {
 	fq.mu.RLock()
 	defer fq.mu.RUnlock()
 
+	group = groupKey(group)
+
 	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
 		return leaf.queue.Get(id)
 	}
@@ -430,6 +440,7 @@ func (fq *FairRoundRobinQueue) Delete(group string, id uint64) *Item {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
+	group = groupKey(group)
 	defer fq.trackActive(group, fq.groupActive(group))
 
 	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
@@ -459,6 +470,8 @@ func (fq *FairRoundRobinQueue) UpdatePriority(group string, id uint64, priority 
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
+	group = groupKey(group)
+
 	if leaf, exists := fq.groupKeyToLeaf[group]; exists {
 		leaf.queue.UpdatePriority(id, priority)
 	}
@@ -486,6 +499,8 @@ func (fq *FairRoundRobinQueue) UpdateWeights(group string, id uint64) error {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
+	group = groupKey(group)
+
 	count, ok := fq.unackedByGroup[group]
 	if !ok {
 		return nil
@@ -508,6 +523,7 @@ func (fq *FairRoundRobinQueue) MarkUnacked(group string) {
 	fq.mu.Lock()
 	defer fq.mu.Unlock()
 
+	group = groupKey(group)
 	defer fq.trackActive(group, fq.groupActive(group))
 
 	fq.unackedByGroup[group]++

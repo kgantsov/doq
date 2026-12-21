@@ -42,9 +42,19 @@ func (pq *DelayedQueue) UpdateMaxUnacked(maxUnacked int) error {
 	return nil
 }
 
+// Enqueue adds item, or, when an item with its ID is already queued, moves that
+// item to item's priority. The id index holds one position per ID, so a second
+// entry for an ID could never be reached by Get, Delete or UpdatePriority.
 func (pq *DelayedQueue) Enqueue(group string, item *Item) {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
+
+	if existing := pq.queue.Get(item.ID); existing != nil {
+		pq.track(existing.Priority, -1)
+		pq.queue.UpdatePriority(item.ID, item.Priority)
+		pq.track(item.Priority, 1)
+		return
+	}
 
 	heap.Push(pq.queue, item)
 	pq.track(item.Priority, 1)

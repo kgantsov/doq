@@ -680,3 +680,25 @@ func BenchmarkDelayedQueueDeliverable(b *testing.B) {
 	}
 	b.ReportMetric(float64(slowest.Microseconds()), "max-deliverable-µs")
 }
+
+// TestDelayedQueueEnqueueDuplicateIDDeliverable checks that re-enqueueing a
+// waiting message moves it to the bucket of its new time.
+func TestDelayedQueueEnqueueDuplicateIDDeliverable(t *testing.T) {
+	q := NewDelayedQueue(true)
+	now := time.Now().Unix()
+
+	q.Enqueue("", &Item{ID: 1, Priority: now + 3600})
+	assert.Equal(t, uint64(0), q.Deliverable())
+
+	q.Enqueue("", &Item{ID: 1, Priority: now - 1})
+	assert.Equal(t, uint64(1), q.Deliverable())
+	assert.Empty(t, q.future)
+
+	q.Enqueue("", &Item{ID: 1, Priority: now + 60})
+	assert.Equal(t, uint64(0), q.Deliverable())
+
+	assert.Equal(t, uint64(1), q.Len())
+	require.NotNil(t, q.Delete("", 1))
+	assert.Empty(t, q.future)
+	assert.Empty(t, q.seconds)
+}
